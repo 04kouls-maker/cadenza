@@ -1,13 +1,15 @@
 //! Plugin editors without a display: the scripted test plugin
-//! (`dev.cadenza.test.gui`) opens a "floating" editor (X11, or Win32 on
-//! Windows) that needs no window at all, then reports a GUI edit through the
-//! CLAP timer, flush and output event paths. Covered in-process and (where
-//! there is a sandbox) sandboxed, while processing and while idle (transport
-//! stopped). Tests with real windows live in `editor_display.rs` (X11) and
-//! `editor_windows.rs` (Windows).
+//! (`dev.cadenza.test.gui`) opens a "floating" editor (X11, Win32 on Windows,
+//! Cocoa on macOS) that needs no window at all, then reports a GUI edit
+//! through the CLAP timer, flush and output event paths. Covered in-process
+//! and (where there is a sandbox) sandboxed, while processing and while idle
+//! (transport stopped). On macOS only sandboxed instances have editors: the
+//! in-process rounds are replaced by a check of the refusal. Tests with real
+//! windows live in `editor_display.rs` (X11), `editor_windows.rs` (Windows)
+//! and `editor_macos.rs`.
 
 // Where plugin editors exist (`EDITORS_SUPPORTED`).
-#![cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#![cfg(any(unix, windows))]
 
 mod common;
 
@@ -16,7 +18,9 @@ use std::time::{Duration, Instant};
 use cadenza_dsp::{Processor, Transport};
 #[cfg(unix)]
 use cadenza_plugin_host::instantiate_sandboxed;
-use cadenza_plugin_host::{EditorEvent, PluginEditor, ProcessMode, instantiate_with_editor};
+#[cfg(not(target_os = "macos"))]
+use cadenza_plugin_host::instantiate_with_editor;
+use cadenza_plugin_host::{EditorEvent, PluginEditor, ProcessMode};
 use common::gui_descriptor;
 #[cfg(unix)]
 use common::sandbox_options;
@@ -121,6 +125,7 @@ fn editor_round(p: &mut dyn Processor, editor: &PluginEditor, idle: bool) {
 	assert!(!editor.poll().contains(&EditorEvent::Closed));
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn in_process_editor_reports_gui_edits_while_processing() {
 	let (mut p, editor) =
@@ -128,6 +133,7 @@ fn in_process_editor_reports_gui_edits_while_processing() {
 	editor_round(p.as_mut(), &editor, false);
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn in_process_editor_reports_gui_edits_while_idle() {
 	let (mut p, editor) =
@@ -200,6 +206,7 @@ fn sandbox_crashes_close_the_editor() {
 
 /// In-process: dropping the processor tears the editor down with it; the
 /// handle then fails cleanly.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn editor_handles_outlive_their_instance() {
 	let (p, editor) =
@@ -214,9 +221,45 @@ fn editor_handles_outlive_their_instance() {
 	assert!(editor.save_state().unwrap().is_none());
 }
 
+/// macOS: a plugin's window must live on the main thread of its process,
+/// which only the sandbox process gives it. An in-process instance says so
+/// (before any GUI call reaches the plugin) and goes on working.
+#[cfg(target_os = "macos")]
+#[test]
+fn in_process_editors_are_refused_with_a_way_out() {
+	let (mut p, editor) = cadenza_plugin_host::instantiate_with_editor(
+		gui_descriptor(),
+		SR,
+		BLOCK,
+		None,
+		ProcessMode::Realtime,
+	)
+	.unwrap();
+	for _ in 0..2 {
+		let err = editor
+			.open("Cadenza Test GUI — Track 1")
+			.unwrap_err()
+			.to_string();
+		assert!(err.contains("need sandboxed plugin hosting"), "{err}");
+		assert!(err.contains("CADENZA_PLUGIN_HOSTING"), "{err}");
+		assert!(!editor.is_open());
+	}
+	editor.close().unwrap();
+	// No editor was created: nothing is scripted, and the plugin still runs.
+	let (mut l, mut r) = (vec![0.5f32; BLOCK], vec![0.5f32; BLOCK]);
+	for _ in 0..20 {
+		p.process(&mut l, &mut r, &[], &transport());
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	assert!(editor.poll().is_empty());
+	assert!((l[BLOCK - 1] - 0.5).abs() < 1e-6, "{}", l[BLOCK - 1]);
+	let state = editor.save_state().unwrap().expect("the plugin has state");
+	assert_eq!(f32::from_le_bytes(state[4..8].try_into().unwrap()), 0.0);
+}
+
 #[test]
 fn plugins_without_an_editor_say_so() {
-	let (_p, editor) = instantiate_with_editor(
+	let (_p, editor) = cadenza_plugin_host::instantiate_with_editor(
 		common::descriptor(common::GAIN_ID),
 		SR,
 		BLOCK,

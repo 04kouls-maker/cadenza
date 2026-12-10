@@ -21,6 +21,14 @@ x11rb.workspace = true
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true
 
+# The scripted editors' child view (`examples/support/cocoa.rs`).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSBundle", "NSDate", "NSGeometry", "NSObject", "NSProcessInfo", "NSString"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSButton", "NSControl", "NSEvent", "NSGraphicsContext", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "block2", "objc2-core-foundation"] }
+objc2-core-foundation = { workspace = true, features = ["CFBase", "CFCGTypes", "CFDate", "CFRunLoop", "CFString"] }
+
 # Minimal VST3 plugin for the VST3 host tests (wrapped into a `.vst3` bundle
 # by `cadenza-plugin-host`'s test helpers).
 [[example]]

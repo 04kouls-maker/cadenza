@@ -16,6 +16,10 @@ on:
         type: choice
         default: all
         options: [all, windows, macos, none]
+      real_plugins:
+        description: "macOS: also open the editors of an installed plugin (Surge XT) on macos-15 and macos-26"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -113,3 +117,62 @@ jobs:
       - name: Check the Intel build
         run: cargo check --workspace --locked --target x86_64-apple-darwin
       - run: cargo test --workspace --release --locked --no-fail-fast
+      # A debug build of the sandbox: objc2 then checks every message the AppKit editor
+      # windows send (classes, selectors, argument and return types). Also after a failed
+      # release run, whose report it makes precise.
+      - name: Plugin editor tests (debug build)
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --locked --no-fail-fast -p cadenza-plugin-host
+          --test editor --test editor_macos -- --nocapture
+
+  # The editors of a real (JUCE) plugin on the current and the next macOS: manual runs that
+  # ask for it only (installs Surge XT; `--ignored` tests open its windows on the runner's
+  # desktop).
+  macos-editors:
+    name: macOS plugin editors (${{ matrix.os }})
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.real_plugins &&
+      (inputs.platforms == 'all' || inputs.platforms == 'macos')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      # One line per opened editor on the sandbox's stderr (window size, plugin views).
+      CADENZA_PLUGIN_LOG: "1"
+      CADENZA_TEST_SCREENSHOTS: ${{ github.workspace }}/screenshots
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-editors-${{ matrix.os }}
+      - run: sw_vers
+      - name: Plugin editor tests (debug build)
+        run: >-
+          cargo test --locked --no-fail-fast -p cadenza-plugin-host
+          --test editor --test editor_macos -- --nocapture
+      - name: Engine editor tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p cadenza-engine --test editors
+      - name: Install Surge XT
+        if: ${{ !cancelled() }}
+        run: brew install --cask surge-xt
+      - name: Editors of an installed plugin (Surge XT, CLAP and VST3)
+        if: ${{ !cancelled() }}
+        env:
+          CADENZA_TEST_REQUIRE_INSTALLED: "1"
+        run: >-
+          cargo test --locked -p cadenza-plugin-host --test editor_macos --
+          --ignored --nocapture --test-threads 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: editor-screenshots-${{ matrix.os }}
+          path: screenshots/*.png
+          if-no-files-found: ignore

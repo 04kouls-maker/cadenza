@@ -127,6 +127,11 @@ pub fn sandbox_path() -> Result<PathBuf, PluginError> {
 		.map_err(PluginError::SandboxMissing)
 }
 
+/// Exit code of a child that was asked to quit as an application (macOS:
+/// logout, shutdown, or its plugin terminating "the app"), which it does
+/// without running the plugin's destructors like every other exit.
+pub(crate) const EXIT_QUIT_REQUESTED: i32 = 3;
+
 /// Entry point of the `cadenza-plugin-sandbox` executable. Not for hosts.
 #[doc(hidden)]
 pub fn run_sandbox_child() -> std::process::ExitCode {
@@ -335,6 +340,9 @@ impl Status {
 		};
 		let what = match &reason {
 			CrashReason::Signal { name, .. } => format!("crashed ({name})"),
+			CrashReason::Exited { code } if *code == EXIT_QUIT_REQUESTED => {
+				"was asked to quit by the system and ended".to_string()
+			}
 			CrashReason::Exited { code } => format!("exited unexpectedly (code {code})"),
 			CrashReason::TimedOut { millis } => {
 				format!("hung (no audio within {millis} ms) and was stopped")
@@ -740,13 +748,14 @@ impl EditorLink {
 		Ok(())
 	}
 
-	pub fn open(&self, title: &str) -> Result<(), PluginError> {
+	pub fn open(&self, title: &str, focus: bool) -> Result<(), PluginError> {
 		self.alive()?;
 		let reply = self
 			.link
 			.request(
 				&Request::EditorOpen {
 					title: title.to_string(),
+					focus,
 				},
 				self.link.control_timeout,
 			)

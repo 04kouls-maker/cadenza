@@ -1,5 +1,5 @@
-//! VST3 editors (`IPlugView` embedded with `X11EmbedWindowID`, or `HWND` on
-//! Windows), the plug frame / Linux `IRunLoop` they use, and the controller
+//! VST3 editors (`IPlugView` embedded with `X11EmbedWindowID`, `HWND` on
+//! Windows or `NSView` on macOS), the plug frame / Linux `IRunLoop` they use, and the controller
 //! side of parameter feedback (GUI edits reported, host values mirrored into
 //! the controller).
 
@@ -31,11 +31,15 @@ const MIN_TIMER_PERIOD: Duration = Duration::from_millis(5);
 /// The kind of parent window editors are attached to on this OS.
 #[cfg(windows)]
 const PLATFORM_TYPE: vst3::Steinberg::FIDString = vst3::Steinberg::kPlatformTypeHWND;
+#[cfg(target_os = "macos")]
+const PLATFORM_TYPE: vst3::Steinberg::FIDString = vst3::Steinberg::kPlatformTypeNSView;
 #[cfg(all(unix, not(target_os = "macos")))]
 const PLATFORM_TYPE: vst3::Steinberg::FIDString = vst3::Steinberg::kPlatformTypeX11EmbedWindowID;
 
 #[cfg(windows)]
 const NOT_EMBEDDABLE: &str = "the plugin's editor cannot be embedded into a Windows (HWND) window";
+#[cfg(target_os = "macos")]
+const NOT_EMBEDDABLE: &str = "the plugin's editor cannot be embedded into a Cocoa (NSView) window";
 #[cfg(all(unix, not(target_os = "macos")))]
 const NOT_EMBEDDABLE: &str = "the plugin's editor cannot be embedded into an X11 window";
 
@@ -123,7 +127,7 @@ struct FrameState {
 	/// Our window and its current client size.
 	window: crate::editor::WindowId,
 	size: (u32, u32),
-	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	#[cfg(any(unix, windows))]
 	display: Option<std::rc::Rc<crate::editor::platform::Display>>,
 }
 
@@ -192,23 +196,23 @@ impl IPlugFrameTrait for PlugFrame {
 			if w == 0 || h == 0 {
 				return kInvalidArgument;
 			}
-			#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+			#[cfg(any(unix, windows))]
 			let target = {
 				let mut state = self.lock();
 				state.size = (w, h);
 				state.display.clone().map(|d| (d, state.window))
 			};
-			#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+			#[cfg(not(any(unix, windows)))]
 			{
 				self.lock().size = (w, h);
 			}
 			// Outside the lock: resizing a Win32 window runs its window
 			// procedure before returning.
-			#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+			#[cfg(any(unix, windows))]
 			if let Some((d, window)) = target {
 				// X11 only: lift the fixed-size hints so the window manager
 				// lets the window follow.
-				#[cfg(not(windows))]
+				#[cfg(all(unix, not(target_os = "macos")))]
 				d.set_size_hints(window, w, h, true);
 				d.resize(window, w, h);
 			}
@@ -338,14 +342,14 @@ impl Vst3Editor {
 			self.view.setFrame(std::ptr::null_mut());
 		}
 		self.frame.clear();
-		#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+		#[cfg(any(unix, windows))]
 		{
 			let display = self.frame.lock().display.take();
 			if destroy_window && let Some(d) = display {
 				d.destroy(self.window);
 			}
 		}
-		#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+		#[cfg(not(any(unix, windows)))]
 		let _ = destroy_window;
 	}
 }
@@ -361,8 +365,10 @@ impl Drop for Vst3Plugin {
 }
 
 /// Opens (or raises and retitles) the editor of instance `key`.
-pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), String> {
-	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+pub(crate) fn open(main: &mut MainState, key: u64, title: &str, focus: bool) -> Result<(), String> {
+	#[cfg(not(any(unix, windows)))]
+	let _ = focus;
+	#[cfg(any(unix, windows))]
 	{
 		let plugin = main
 			.vst3
@@ -372,7 +378,7 @@ pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), St
 		if let Some(editor) = &plugin.editor {
 			if let Some(d) = main.gui.connected() {
 				d.set_title(editor.window, title);
-				d.show(editor.window);
+				crate::editor::show_window(&d, editor.window, focus);
 			}
 			return Ok(());
 		}
@@ -380,6 +386,16 @@ pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), St
 			.controller()
 			.ok_or("the plugin has no edit controller, so it has no editor")?
 			.clone();
+		// AppKit first: no view call may reach a plugin off the main thread of
+		// the process (in-process hosting fails here), and the process comes
+		// to the front before the plugin can show anything of its own.
+		#[cfg(target_os = "macos")]
+		{
+			let display = main.gui.display()?;
+			if focus {
+				display.activate();
+			}
+		}
 		// SAFETY: main-thread controller call; the returned view carries one
 		// reference, which `from_raw` takes over.
 		let view = unsafe { ComPtr::from_raw(controller.createView(c"editor".as_ptr())) }
@@ -432,8 +448,8 @@ pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), St
 			.as_com_ref::<IPlugFrame>()
 			.map_or(std::ptr::null_mut(), |r| r.as_ptr());
 		// SAFETY: the frame outlives the view's use of it (cleared in teardown);
-		// `content` is a live window (X11 id or `HWND`), passed as the
-		// platform handle.
+		// `content` is a live window (X11 id, `HWND`, or `NSView` on macOS),
+		// passed as the platform handle.
 		let attached = unsafe {
 			view.setFrame(frame_ptr);
 			view.attached(content as usize as *mut std::ffi::c_void, PLATFORM_TYPE)
@@ -445,7 +461,9 @@ pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), St
 			display.destroy(window.top);
 			return Err("the plugin failed to attach its editor to the Cadenza window".into());
 		}
-		display.show(window.top);
+		crate::editor::show_window(&display, window.top, focus);
+		#[cfg(target_os = "macos")]
+		display.log_opened(window.top, &plugin_id);
 		main.gui
 			.windows
 			.insert(window.top, crate::main_thread::Owner::Vst3(key));
@@ -459,7 +477,7 @@ pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), St
 		plugin.sync_mirror();
 		Ok(())
 	}
-	#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+	#[cfg(not(any(unix, windows)))]
 	{
 		let _ = (main, key, title);
 		Err(crate::editor::UNSUPPORTED.into())
@@ -480,13 +498,25 @@ fn teardown(main: &mut MainState, key: u64, destroy_window: bool) -> bool {
 	true
 }
 
-/// Closes the editor at the host's request (no-op without one).
+/// Closes the editor right away (no-op without one): its instance is going.
 pub(crate) fn close(main: &mut MainState, key: u64) {
 	teardown(main, key, true);
 }
 
 fn closed_by_user(main: &mut MainState, key: u64, destroy_window: bool) {
-	if teardown(main, key, destroy_window)
+	crate::editor::close_editor(
+		main,
+		crate::main_thread::Owner::Vst3(key),
+		true,
+		!destroy_window,
+	);
+}
+
+/// The teardown behind [`crate::editor::close_editor`]. `window_gone`: our
+/// window was already destroyed.
+pub(crate) fn finish_close(main: &mut MainState, key: u64, by_user: bool, window_gone: bool) {
+	if teardown(main, key, !window_gone)
+		&& by_user
 		&& let Some(a) = main
 			.vst3
 			.instances
@@ -497,7 +527,7 @@ fn closed_by_user(main: &mut MainState, key: u64, destroy_window: bool) {
 	}
 }
 
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(any(unix, windows))]
 pub(crate) fn window_event(main: &mut MainState, key: u64, event: crate::editor::WindowEvent) {
 	use crate::editor::WindowEvent;
 	match event {

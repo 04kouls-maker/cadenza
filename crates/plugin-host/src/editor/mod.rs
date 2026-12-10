@@ -15,12 +15,18 @@
 //! dispatches the messages of the editor windows and of the plugins' own
 //! child windows and timers.
 //!
+//! macOS only shows windows on the main thread of a process, so editors
+//! exist there for sandboxed instances only: the sandbox child gives its main
+//! thread to the plugin and runs AppKit's loop on it once the first editor
+//! opens (`main_thread/macos.rs`). An in-process instance reports an error
+//! that says so.
+//!
 //! Editor windows: the editor is embedded into a top-level window Cadenza
-//! creates, an X11 one on Linux/BSD (`x11.rs`; XWayland on Wayland) and a
-//! Win32 one on Windows (`win32.rs`); CLAP plugins that cannot embed get a
-//! floating window of their own instead. Both sides of resizing are handled
-//! (plugin requests, user resizes when the plugin allows them) and the close
-//! button closes the editor.
+//! creates, an X11 one on Linux/BSD (`x11.rs`; XWayland on Wayland), a Win32
+//! one on Windows (`win32.rs`) and an AppKit one on macOS (`cocoa.rs`); CLAP
+//! plugins that cannot embed get a floating window of their own instead.
+//! Both sides of resizing are handled (plugin requests, user resizes when
+//! the plugin allows them) and the close button closes the editor.
 //!
 //! # Parameter feedback
 //!
@@ -47,14 +53,19 @@ pub(crate) mod x11;
 #[cfg(windows)]
 pub(crate) mod win32;
 
-/// The window layer of this OS (`Display`, `EditorWindow`).
+#[cfg(target_os = "macos")]
+pub(crate) mod cocoa;
+
+/// The window layer of this OS (`Display`, `EditorWindow`, `Content`).
+#[cfg(target_os = "macos")]
+pub(crate) use cocoa as platform;
 #[cfg(windows)]
 pub(crate) use win32 as platform;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) use x11 as platform;
 
-/// What identifies one of our top-level editor windows: an X11 window id, or
-/// an `HWND` on Windows.
+/// What identifies one of our top-level editor windows: an X11 window id, an
+/// `HWND` on Windows, a number of our own on macOS.
 #[cfg(windows)]
 pub(crate) type WindowId = isize;
 #[cfg(not(windows))]
@@ -243,11 +254,38 @@ impl LocalEditor {
 		}
 	}
 
-	pub fn open(&self, title: &str) -> Result<(), PluginError> {
+	fn owner(&self) -> Owner {
+		match self.format {
+			PluginFormat::Clap => Owner::Clap(self.key),
+			PluginFormat::Vst3 => Owner::Vst3(self.key),
+		}
+	}
+
+	pub fn open(&self, title: &str, focus: bool) -> Result<(), PluginError> {
 		let (format, key, title) = (self.format, self.key, title.to_string());
-		let result = crate::main_thread::run_on_main(move |main| match format {
-			PluginFormat::Clap => crate::clap::editor::open(main, key, &title),
-			PluginFormat::Vst3 => crate::vst3::editor::open(main, key, &title),
+		// AppKit starts in a job of its own: the next job waits for the main
+		// thread to switch to the application's loop, so the plugin creates
+		// its GUI in a running application, as in any other host. This is
+		// also where an in-process instance learns it has no editors.
+		#[cfg(target_os = "macos")]
+		crate::main_thread::run_on_main(move |main| {
+			// A CLAP plugin without a GUI says so in the open job, without
+			// AppKit being started for it.
+			if format == PluginFormat::Clap && !crate::clap::editor::has_gui(main, key) {
+				return Ok(());
+			}
+			main.gui.display().map(|_| ())
+		})?
+		.map_err(|e| self.error(e))?;
+		#[cfg(target_os = "macos")]
+		let owner = self.owner();
+		let result = crate::main_thread::run_on_main(move |main| {
+			#[cfg(target_os = "macos")]
+			cancel_pending_close(main, owner);
+			match format {
+				PluginFormat::Clap => crate::clap::editor::open(main, key, &title, focus),
+				PluginFormat::Vst3 => crate::vst3::editor::open(main, key, &title, focus),
+			}
 		})?;
 		result.map_err(|e| self.error(e))?;
 		self.shared.closed.store(false, Ordering::Release);
@@ -256,11 +294,8 @@ impl LocalEditor {
 	}
 
 	pub fn close(&self) -> Result<(), PluginError> {
-		let (format, key) = (self.format, self.key);
-		crate::main_thread::run_on_main(move |main| match format {
-			PluginFormat::Clap => crate::clap::editor::close(main, key),
-			PluginFormat::Vst3 => crate::vst3::editor::close(main, key),
-		})?;
+		let owner = self.owner();
+		crate::main_thread::run_on_main(move |main| close_editor(main, owner, false, false))?;
 		self.shared.open.store(false, Ordering::Release);
 		Ok(())
 	}
@@ -319,8 +354,20 @@ impl PluginEditor {
 	/// API, or no X server is reachable.
 	pub fn open(&self, title: &str) -> Result<(), PluginError> {
 		match &*self.0 {
-			Link::Local(l) => l.open(title),
-			Link::Sandboxed(s) => s.open(title),
+			Link::Local(l) => l.open(title, true),
+			Link::Sandboxed(s) => s.open(title, true),
+		}
+	}
+
+	/// [`Self::open`] for an editor the host brings back on its own, such as
+	/// the one of an instance that replaces another whose editor was open:
+	/// where the window system lets the host choose (macOS, where the window
+	/// belongs to the plugin's process), the window appears in front without
+	/// taking the keyboard from the application the user is working in.
+	pub fn restore(&self, title: &str) -> Result<(), PluginError> {
+		match &*self.0 {
+			Link::Local(l) => l.open(title, false),
+			Link::Sandboxed(s) => s.open(title, false),
 		}
 	}
 
@@ -368,13 +415,15 @@ use crate::main_thread::{MainState, Owner};
 /// One main-thread service round: window events, then every instance's GUI
 /// requests, timers and edits.
 pub(crate) fn service(main: &mut MainState) {
-	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	#[cfg(target_os = "macos")]
+	finish_pending_closes(main);
+	#[cfg(any(unix, windows))]
 	service_windows(main);
 	crate::clap::editor::service(main);
 	crate::vst3::editor::service(main);
 }
 
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(any(unix, windows))]
 fn service_windows(main: &mut MainState) {
 	let Some(display) = main.gui.connected() else {
 		return;
@@ -397,6 +446,84 @@ fn service_windows(main: &mut MainState) {
 			Some(Owner::Vst3(key)) => crate::vst3::editor::window_event(main, key, event),
 			None => {}
 		}
+	}
+}
+
+/// Tears down the editor of `owner` (no-op without one). `by_user`: the user
+/// or the plugin closed it, so the host is told with [`EditorEvent::Closed`];
+/// `gone`: what would be torn down no longer exists (CLAP: the plugin
+/// destroyed its GUI itself; VST3: our window was destroyed).
+///
+/// On macOS the teardown waits while a nested user-interface loop runs on
+/// the main thread (a modal dialog, a sheet, a menu of the plugin): the code
+/// that started it is further up the stack, inside the very views this would
+/// free. The caller is not kept waiting: to the host the editor is closed
+/// either way (it stopped polling it), and opening it again cancels the wait.
+pub(crate) fn close_editor(main: &mut MainState, owner: Owner, by_user: bool, gone: bool) {
+	#[cfg(target_os = "macos")]
+	if main.gui.connected().is_some_and(|d| d.nested_ui()) {
+		match main.gui.pending_close.iter_mut().find(|p| p.owner == owner) {
+			Some(pending) => {
+				pending.by_user |= by_user;
+				pending.gone |= gone;
+			}
+			None => main
+				.gui
+				.pending_close
+				.push(crate::main_thread::PendingClose {
+					owner,
+					by_user,
+					gone,
+				}),
+		}
+		return;
+	}
+	finish_close(main, owner, by_user, gone);
+}
+
+fn finish_close(main: &mut MainState, owner: Owner, by_user: bool, gone: bool) {
+	match owner {
+		Owner::Clap(key) => crate::clap::editor::finish_close(main, key, by_user, gone),
+		Owner::Vst3(key) => crate::vst3::editor::finish_close(main, key, by_user, gone),
+	}
+}
+
+/// An editor is opened while its close is still put off: the close is
+/// dropped and the editor kept, unless there is nothing left to keep (the
+/// plugin destroyed its GUI itself), in which case only our side is cleaned
+/// up now, silently: to the host this editor was closed and is opened again.
+#[cfg(target_os = "macos")]
+fn cancel_pending_close(main: &mut MainState, owner: Owner) {
+	let (cancelled, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut main.gui.pending_close)
+		.into_iter()
+		.partition(|p| p.owner == owner);
+	main.gui.pending_close = kept;
+	if cancelled.iter().any(|p| p.gone) {
+		finish_close(main, owner, false, true);
+	}
+}
+
+/// Shows an editor window. Without `focus` (macOS) it does not take the
+/// keyboard or bring its process forward.
+#[cfg(any(unix, windows))]
+pub(crate) fn show_window(display: &platform::Display, window: WindowId, focus: bool) {
+	#[cfg(target_os = "macos")]
+	if !focus {
+		display.show_behind_the_keyboard(window);
+		return;
+	}
+	let _ = focus;
+	display.show(window);
+}
+
+/// Runs the teardowns [`close_editor`] put off, once no nested loop is left.
+#[cfg(target_os = "macos")]
+fn finish_pending_closes(main: &mut MainState) {
+	if main.gui.pending_close.is_empty() || main.gui.connected().is_some_and(|d| d.nested_ui()) {
+		return;
+	}
+	for pending in std::mem::take(&mut main.gui.pending_close) {
+		finish_close(main, pending.owner, pending.by_user, pending.gone);
 	}
 }
 
@@ -438,6 +565,7 @@ pub(crate) fn collect_fds(
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum FdOwner {
 	/// The X11 connection (its events are read by the next service round).
+	#[cfg(not(target_os = "macos"))]
 	Display,
 	Plugin(Owner),
 }
@@ -447,6 +575,7 @@ pub(crate) enum FdOwner {
 pub(crate) fn dispatch_fds(main: &mut MainState, ready: &[(i32, i16, FdOwner)]) {
 	for &(fd, revents, owner) in ready {
 		match owner {
+			#[cfg(not(target_os = "macos"))]
 			FdOwner::Display => {}
 			FdOwner::Plugin(Owner::Clap(key)) => crate::clap::editor::on_fd(main, key, fd, revents),
 			FdOwner::Plugin(Owner::Vst3(key)) => crate::vst3::editor::on_fd(main, key, fd),
@@ -456,11 +585,11 @@ pub(crate) fn dispatch_fds(main: &mut MainState, ready: &[(i32, i16, FdOwner)]) 
 
 /// Window positions remembered per plugin id for the life of this process
 /// (phase 11's title strip: "put it back where I left it" within a session).
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(any(unix, windows))]
 static LAST_POSITION: std::sync::LazyLock<Mutex<HashMap<String, (i32, i32)>>> =
 	std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(any(unix, windows))]
 pub(crate) fn remembered_position(plugin_id: &str) -> Option<(i32, i32)> {
 	LAST_POSITION
 		.lock()
@@ -469,7 +598,7 @@ pub(crate) fn remembered_position(plugin_id: &str) -> Option<(i32, i32)> {
 		.copied()
 }
 
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(any(unix, windows))]
 pub(crate) fn remember_position(plugin_id: &str, pos: (i32, i32)) {
 	LAST_POSITION
 		.lock()
@@ -480,29 +609,33 @@ pub(crate) fn remember_position(plugin_id: &str, pos: (i32, i32)) {
 /// Height in pixels of the host-drawn title strip on top of every embedded
 /// editor window: the X11 window reported by [`find_window`] (and seen by a
 /// window manager) is the plugin's content size plus this. `0` on OSes
-/// without the strip (Windows draws its own caption around the content).
+/// without the strip (Windows and macOS draw their own title bar around the
+/// content).
 #[cfg(all(unix, not(target_os = "macos")))]
 pub const TITLE_STRIP_HEIGHT: u32 = geometry::STRIP_HEIGHT;
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 pub const TITLE_STRIP_HEIGHT: u32 = 0;
 
-/// Whether plugin editors can be shown on this OS at all.
-pub const EDITORS_SUPPORTED: bool = cfg!(any(windows, all(unix, not(target_os = "macos"))));
+/// Whether plugin editors can be shown on this OS at all (on macOS: for
+/// sandboxed instances).
+pub const EDITORS_SUPPORTED: bool = cfg!(any(unix, windows));
 
 /// Why editors cannot be shown here (other OSes).
-#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
-pub(crate) const UNSUPPORTED: &str = "plugin editor windows are only implemented on Linux (X11/XWayland) and Windows so \
-	 far; use the generic parameter controls instead";
+#[cfg(not(any(unix, windows)))]
+pub(crate) const UNSUPPORTED: &str = "plugin editor windows are only implemented on Linux (X11/XWayland), Windows and \
+	 macOS so far; use the generic parameter controls instead";
 
 /// The size of the top-level editor window titled exactly `title` (on the X
 /// server of `$DISPLAY`, or on the Windows desktop), or `None` when there is
-/// none. For tests and diagnostics; `Err` without an X server.
+/// none. For tests and diagnostics; `Err` without an X server. On macOS only
+/// windows of the calling process are found, from its main thread: the
+/// windows of sandboxed plugins belong to other processes.
 pub fn find_window(title: &str) -> Result<Option<(u32, u32)>, String> {
-	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	#[cfg(any(unix, windows))]
 	{
 		platform::find_window_titled(title)
 	}
-	#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+	#[cfg(not(any(unix, windows)))]
 	{
 		let _ = title;
 		Err(UNSUPPORTED.into())

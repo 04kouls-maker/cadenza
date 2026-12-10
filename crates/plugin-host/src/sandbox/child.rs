@@ -5,7 +5,11 @@
 //! Threads: the process main thread runs the control loop; a dedicated
 //! `cadenza-sandbox-audio` thread waits on the request futex and processes
 //! blocks; the plugin's own main thread (`cadenza-plugin-main`, as in any
-//! host process) owns the instance and runs its editor and event loop. The
+//! host process) owns the instance and runs its editor and event loop. On
+//! macOS the roles of the first and the last are swapped: windows only work
+//! on the main thread of a process, so that thread is the plugin's
+//! (`main_thread/macos.rs`) and the control loop runs on a
+//! `cadenza-sandbox-control` thread. The
 //! host never overlaps a processor control request with an audio request
 //! (both need `&mut` on its side, and it waits for a late audio request to
 //! finish before any control request), so the mutex around the processor is
@@ -108,6 +112,11 @@ fn harden(args: &Args) -> Result<std::fs::File, String> {
 	}
 }
 
+/// Stack of the control thread on macOS: what the main thread it stands in
+/// for has by default.
+#[cfg(target_os = "macos")]
+const CONTROL_STACK: usize = 8 << 20;
+
 /// Entry point of the `cadenza-plugin-sandbox` executable.
 #[cfg(unix)]
 pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -125,11 +134,34 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
 		eprintln!("cadenza-plugin-sandbox: {info}");
 		std::process::abort();
 	}));
-	let mut out = match harden(&args) {
+	#[cfg(target_os = "macos")]
+	match crate::main_thread::adopt_process_main_thread() {
+		Ok(plugin_main) => {
+			let control = std::thread::Builder::new()
+				.name("cadenza-sandbox-control".into())
+				.stack_size(CONTROL_STACK)
+				.spawn(move || exit_now(i32::from(serve(&args))));
+			if control.is_err() {
+				eprintln!("cadenza-plugin-sandbox: cannot start the control thread");
+				return ExitCode::from(1);
+			}
+			plugin_main.run()
+		}
+		// Without the main thread the plugin still plays; it has no editor.
+		Err(e) => eprintln!("cadenza-plugin-sandbox: {e}"),
+	}
+	ExitCode::from(serve(&args))
+}
+
+/// Serves the host until it goes away (the process then ends from here).
+/// Returns the exit code of a start that failed.
+#[cfg(unix)]
+fn serve(args: &Args) -> u8 {
+	let mut out = match harden(args) {
 		Ok(f) => f,
 		Err(e) => {
 			eprintln!("cadenza-plugin-sandbox: {e}");
-			return ExitCode::from(1);
+			return 1;
 		}
 	};
 	sync::prepare();
@@ -137,14 +169,14 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
 		Ok(r) => Arc::new(r),
 		Err(e) => {
 			eprintln!("cadenza-plugin-sandbox: {e}");
-			return ExitCode::from(1);
+			return 1;
 		}
 	};
 	let layout = match Layout::from_header(region.words()) {
 		Ok(l) => l,
 		Err(e) => {
 			eprintln!("cadenza-plugin-sandbox: {e}");
-			return ExitCode::from(1);
+			return 1;
 		}
 	};
 
@@ -261,10 +293,17 @@ fn handle_editor(editor: &PluginEditor, request: Request) -> Reply {
 		..Reply::default()
 	};
 	match request {
-		Request::EditorOpen { title } => match editor.open(&title) {
-			Ok(()) => Reply::default(),
-			Err(e) => error(e),
-		},
+		Request::EditorOpen { title, focus } => {
+			let opened = if focus {
+				editor.open(&title)
+			} else {
+				editor.restore(&title)
+			};
+			match opened {
+				Ok(()) => Reply::default(),
+				Err(e) => error(e),
+			}
+		}
 		Request::EditorClose => match editor.close() {
 			Ok(()) => Reply::default(),
 			Err(e) => error(e),

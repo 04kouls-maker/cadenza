@@ -47,7 +47,8 @@ after the instrument). Unusable sidechains/routes are ignored with warnings. CLA
 non-main input port is the sidechain; VST3: the first `kAux` input bus; every non-main output
 port/bus with channels is an extra output (sandboxed too, via extra shm channels).
 Plugin hosting: CLAP/VST3 devices run **sandboxed by default** (one `cadenza-plugin-sandbox`
-process each, found via `CADENZA_PLUGIN_SANDBOX` or next to the executable); opt out with
+process each, found via `CADENZA_PLUGIN_SANDBOX`, next to the executable or, in the macOS app
+bundle, in `Contents/Helpers`); opt out with
 `PluginHosting::in_process()` / `CADENZA_PLUGIN_HOSTING=in-process` (debugging, benchmarks). A
 missing sandbox falls back to in-process with one actionable warning. A plugin that crashes or
 hangs is bypassed (instrument silent, effect pass-through), the render completes, and
@@ -116,8 +117,49 @@ then the window follows the plugin's new size). The window procedure only queues
 `WindowEvent`s for the next service round. New windows center on the work area of the monitor
 under the pointer; the position a user drags to is remembered per plugin id as on X11. No
 sandbox on Windows, so editors (like the plugins) live in the host process.
+macOS (`editor::cocoa`, `main_thread::macos`, `main_thread::driven` shared with Windows): AppKit
+only works on the main thread of its process, so editors exist **for sandboxed plugins only**. The
+sandbox child gives its process main thread to the plugin (`adopt_process_main_thread`; its
+control loop moves to a `cadenza-sandbox-control` thread): jobs run from a `CFRunLoopSource`,
+the service round from a `CFRunLoopTimer`, both in the common modes (served during window drags,
+menus and modal panels, skipped while a job or service is further up the stack). AppKit starts
+with the first editor only (renders and editor-less sessions never touch the window server): an
+`NSApplication` with the Accessory policy (no Dock icon, no app switcher entry), a minimal menu
+(Edit and Window shortcuts, no Quit), App Nap off, then the thread switches from the plain run
+loop to `[NSApp run]`; `LocalEditor::open` runs a prepare job first and the open job waits for
+the switch (at most 2 s, should a loop of the plugin's own keep the thread), so the plugin
+creates its GUI in a running application. Each editor is the content view (plain, not flipped) of our own titled `NSWindow`: CLAP
+api `cocoa`, VST3 `kPlatformTypeNSView`, sizes in points (no scale calls), resizable = the
+resize style bit, no zoom, no tabbing, not restorable, `FullScreenAuxiliary | MoveToActiveSpace`
+(shown on the Space of a full-screen Cadenza window), size never shrunk to the screen
+(`constrainFrameRect:toScreen:` only moves). The window delegate only queues `WindowEvent`s
+(so does `performClose:`, Cmd-W, which would otherwise beep).
+Closing waits while a nested UI loop runs on the main thread (application-modal window, sheet,
+run-loop mode other than the default: a plugin's dialog or menu, a window drag): the teardown is
+kept in `GuiState.pending_close` and done by the next service round outside it, the caller is
+answered at once, a new `open` cancels it and keeps the editor, or opens a fresh one if the
+plugin had destroyed its GUI itself (instance drop stays immediate). A quit request to
+the child (logout, a plugin calling `terminate:`) ends it with `_exit(3)`, reported as a crash
+"was asked to quit by the system". In-process instances (`CADENZA_PLUGIN_HOSTING=in-process`, or
+a missing sandbox executable) fail `open` with an error that says so, before any GUI call
+reaches the plugin; a CLAP plugin without a GUI still answers "no editor". Known limits: the
+editor window belongs to the sandbox process (it can go behind Cadenza's window, Cadenza's
+shortcuts do not work while it has the keyboard, the menu bar then shows the helper's name);
+plugins see no host bundle identifier (the helper is unbundled, for audio as well as editors);
+a plugin's Objective-C exception ends its sandbox (reported as a crash); a plugin's own modal
+loop in the default run-loop mode (JUCE's synchronous modal loops) is not recognised as nested,
+so a host close during it tears the editor down under the plugin, contained by the sandbox;
+what the user changes in a plugin dialog that outlives a host close is only picked up when the
+editor is opened again; windows a plugin shows before its first editor are not served events
+(AppKit is not running yet); positions are remembered per sandbox process, so a reload (new
+processes) centres the restored editors again; no editors without a window-server session; if
+the host dies while a plugin's modal dialog blocks the main thread, the child and its window
+stay until that dialog ends.
 `PluginEditor` handle (from `instantiate_with_editor`, `ClapProcessor/Vst3Processor/
-SandboxedProcessor::editor()`, `Graph::plugin_editor`): `open(title)/close/is_open/poll()
+SandboxedProcessor::editor()`, `Graph::plugin_editor`): `open(title)/restore(title)` (`restore`
+= `open` for an editor the host brings back itself, as `Player::load` does for the editors that
+were open: on macOS the window comes to the front without activating the plugin's process, so
+the keyboard and the menu bar stay with Cadenza; elsewhere the same as `open`)`/close/is_open/poll()
 -> Vec<EditorEvent { GestureBegin, Value{param, plain}, GestureEnd, StateChanged, Closed }>/
 save_state()` (live instance). CLAP edits = output events of `process`/`params.flush`, pushed by
 the audio thread into a wait-free rtrb; VST3 `begin/perform/endEdit` (main thread) -> value to
@@ -131,7 +173,11 @@ Vec<EditorUpdate>/capture_editor_states(project, devices)/take_editor_states()`;
 dirty live states over to the new instances and re-opens open editors; `set_live_param` skips
 echoing a value the editor just reported. Display tests: `cargo test -p cadenza-plugin-host
 --release --test editor_display -- --ignored --test-threads 1` (scripted plugins + Surge XT/LSP);
-on Windows `--test editor_windows` runs by default (scripted plugins in real windows).
+on Windows `--test editor_windows` runs by default (scripted plugins in real windows); on macOS
+`--test editor_macos` runs by default (scripted plugins in real windows of their sandbox
+processes, checked through the host API, `CGWindowListCopyWindowInfo` and report files the test
+editors write from the inside: `test-plugins/examples/support/cocoa.rs`), `-- --ignored` opens
+the editors of an installed Surge XT.
 Sample zones: `compile` converts `Device.zones` (or any `uses_samples` device) to DSP zones whose
 audio is decoded + resampled to the engine rate through `AudioCache::global()` and shared as
 `Arc` (`samples::CachedSample`, no copy, nothing on the audio thread); a missing/unreadable

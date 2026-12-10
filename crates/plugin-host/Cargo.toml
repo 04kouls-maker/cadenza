@@ -28,5 +28,16 @@ x11rb.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
+# Plugin editor windows (AppKit) and the run loop of the sandbox's main thread.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSArray", "NSGeometry", "NSNotification", "NSObject", "NSProcessInfo", "NSString", "NSThread"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSButton", "NSControl", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSWindowRestoration", "objc2-core-foundation"] }
+objc2-core-foundation = { workspace = true, features = ["CFBase", "CFCGTypes", "CFDate", "CFRunLoop", "CFString"] }
+
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-graphics = { workspace = true, features = ["CGWindow", "CGGeometry"] }
+objc2-core-foundation = { workspace = true, features = ["CFArray", "CFBase", "CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }

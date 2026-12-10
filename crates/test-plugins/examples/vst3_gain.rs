@@ -14,7 +14,9 @@
 //! controller state is the 4 bytes `CTRL`.
 //!
 //! Editor: `createView("editor")` returns a view that accepts
-//! `X11EmbedWindowID` parents (`HWND` ones on Windows; it draws nothing). Once
+//! `X11EmbedWindowID` parents (`HWND` ones on Windows, `NSView` ones on macOS,
+//! where it adds the reporting child view of `support/cocoa.rs`; elsewhere it
+//! draws nothing). Once
 //! attached it registers a 10 ms timer on the frame's `IRunLoop` (which the
 //! host offers on every OS); the first tick scripts a GUI edit
 //! (`beginEdit(0)`, `performEdit(0, -6 dB)`, `endEdit(0)` on the component
@@ -33,6 +35,10 @@ use vst3::Steinberg::Linux::{IRunLoop, IRunLoopTrait, ITimerHandler, ITimerHandl
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComRef, ComWrapper, uid};
+
+#[cfg(target_os = "macos")]
+#[path = "support/cocoa.rs"]
+mod cocoa;
 
 const LATENCY: u32 = 32;
 
@@ -323,6 +329,8 @@ struct ViewState {
 	view: Cell<*mut IPlugView>,
 	ticks: Cell<u32>,
 	size: Cell<(i32, i32)>,
+	#[cfg(target_os = "macos")]
+	child: RefCell<Option<cocoa::ChildView>>,
 }
 
 struct ViewTimer(Rc<ViewState>);
@@ -357,6 +365,13 @@ impl ITimerHandlerTrait for ViewTimer {
 					unsafe { frame.resizeView(s.view.get(), &mut rect) };
 				}
 			}
+			#[cfg(target_os = "macos")]
+			_ => {
+				if let Some(child) = s.child.borrow_mut().as_mut() {
+					child.tick(cocoa::Controls::default());
+				}
+			}
+			#[cfg(not(target_os = "macos"))]
 			_ => {}
 		}
 	}
@@ -387,7 +402,9 @@ impl IPlugViewTrait for GainView {
 	unsafe fn isPlatformTypeSupported(&self, r#type: FIDString) -> tresult {
 		#[cfg(windows)]
 		let platform = kPlatformTypeHWND;
-		#[cfg(not(windows))]
+		#[cfg(target_os = "macos")]
+		let platform = kPlatformTypeNSView;
+		#[cfg(not(any(windows, target_os = "macos")))]
 		let platform = kPlatformTypeX11EmbedWindowID;
 		let wanted = unsafe { std::ffi::CStr::from_ptr(platform) };
 		if !r#type.is_null() && unsafe { std::ffi::CStr::from_ptr(r#type) } == wanted {
@@ -401,6 +418,15 @@ impl IPlugViewTrait for GainView {
 		if parent.is_null() {
 			return kInvalidArgument;
 		}
+		#[cfg(target_os = "macos")]
+		{
+			let (w, h) = self.state.size.get();
+			let Some(child) = cocoa::ChildView::create(parent, w.max(1) as u32, h.max(1) as u32)
+			else {
+				return kResultFalse;
+			};
+			*self.state.child.borrow_mut() = Some(child);
+		}
 		if let Some(run_loop) = self.run_loop() {
 			unsafe { run_loop.registerTimer(self.timer_ptr(), 10) };
 		}
@@ -410,6 +436,10 @@ impl IPlugViewTrait for GainView {
 	unsafe fn removed(&self) -> tresult {
 		if let Some(run_loop) = self.run_loop() {
 			unsafe { run_loop.unregisterTimer(self.timer_ptr()) };
+		}
+		#[cfg(target_os = "macos")]
+		if let Some(child) = self.state.child.borrow_mut().take() {
+			child.destroy();
 		}
 		kResultOk
 	}
@@ -448,6 +478,13 @@ impl IPlugViewTrait for GainView {
 		}
 		let r = unsafe { *size };
 		self.state.size.set((r.right - r.left, r.bottom - r.top));
+		#[cfg(target_os = "macos")]
+		if let Some(child) = self.state.child.borrow_mut().as_mut() {
+			child.set_size(
+				(r.right - r.left).max(1) as u32,
+				(r.bottom - r.top).max(1) as u32,
+			);
+		}
 		kResultOk
 	}
 

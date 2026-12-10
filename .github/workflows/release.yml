@@ -188,11 +188,17 @@ jobs:
       - name: Universal .app and dmg
         run: |
           app="dist/$NAME/Cadenza.app"
-          mkdir -p "$app/Contents/MacOS"
-          for b in cadenza cadenza-app cadenza-plugin-sandbox cadenza-plugin-scanner; do
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
+          for b in cadenza cadenza-app cadenza-plugin-scanner; do
             lipo -create -output "$app/Contents/MacOS/$b" \
               "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
           done
+          # Not in Contents/MacOS: an executable there is the app itself to macOS, and the
+          # sandbox shows windows (plugin editors). From Helpers it is a plain process
+          # without a second Dock icon (found by `scanner::locate_executable`).
+          lipo -create -output "$app/Contents/Helpers/cadenza-plugin-sandbox" \
+            target/aarch64-apple-darwin/release/cadenza-plugin-sandbox \
+            target/x86_64-apple-darwin/release/cadenza-plugin-sandbox
           sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
           plutil -lint "$app/Contents/Info.plist"
           mkdir -p "$app/Contents/Resources"
@@ -200,7 +206,14 @@ jobs:
           cp packaging/icons/cadenza.icns "$app/Contents/Resources/"
           cp -R assets/samples "$app/Contents/Resources/samples"
           cp LICENSE "dist/$NAME/"
+          # `--deep` only signs nested code in the standard places: the helper first.
+          codesign --force --sign - "$app/Contents/Helpers/cadenza-plugin-sandbox"
           codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --verify --strict --verbose=2 "$app/Contents/Helpers/cadenza-plugin-sandbox"
+          test -x "$app/Contents/Helpers/cadenza-plugin-sandbox"
+          test ! -e "$app/Contents/MacOS/cadenza-plugin-sandbox"
+          lipo "$app/Contents/Helpers/cadenza-plugin-sandbox" -verify_arch arm64 x86_64
           ln -s /Applications "dist/$NAME/Applications"
           hdiutil create -volname Cadenza -srcfolder "dist/$NAME" -ov -format UDZO "dist/$NAME.dmg"
       - uses: actions/upload-artifact@v4

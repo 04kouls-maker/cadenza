@@ -1974,7 +1974,7 @@ impl Player {
 				.editors
 				.slots
 				.get(&device)
-				.is_some_and(|s| s.editor.open(&title).is_ok());
+				.is_some_and(|s| s.editor.restore(&title).is_ok());
 			if reopened {
 				self.editors.open.insert(device, title);
 			} else {

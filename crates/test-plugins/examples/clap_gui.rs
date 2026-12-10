@@ -4,14 +4,20 @@
 //! Params (plain values):
 //! - 0 `gain` (-60..12 dB, default 0): linear gain;
 //! - 1 `close` (0..1): above 0.5 while the editor is shown, the plugin closes
-//!   its (floating) window on its own, as a user clicking its close button.
+//!   its (floating) window on its own, as a user clicking its close button
+//!   (on macOS the embedded editor clicks the close button of the host's
+//!   window instead);
+//! - 2 `nest` (0..1): macOS, embedded: above 0.5 the editor runs a nested
+//!   run loop from an event handler, as a plugin's modal dialog does.
 //!
-//! Editor (`gui` extension; the `x11` API, or `win32` on Windows):
+//! Editor (`gui` extension; the `x11` API, `win32` on Windows, `cocoa` on
+//! macOS):
 //! - Floating windows are "supported" without touching any display (the
 //!   window is imaginary), so editor plumbing is testable headless; setting
 //!   `CADENZA_TEST_GUI_EMBED=1` withdraws floating support, and the embedded
 //!   mode then creates a real 300x200 child window (an X11 one, which needs a
-//!   display, or a Win32 one).
+//!   display, a Win32 one, or an `NSView` that also reports what it sees to
+//!   the test: `support/cocoa.rs`).
 //! - Showing the editor registers a 10 ms host timer (timer-support). On its
 //!   first tick the plugin scripts a GUI edit: it asks for a parameter flush
 //!   and outputs `gesture begin(0)`, `value(0, -6 dB)`, `gesture end(0)` from
@@ -49,14 +55,22 @@ use clack_plugin::prelude::*;
 use clack_plugin::stream::{InputStream, OutputStream};
 use clack_plugin::utils::Cookie;
 
+#[cfg(target_os = "macos")]
+#[path = "support/cocoa.rs"]
+mod cocoa;
+
 /// The windowing API of this OS.
 #[cfg(windows)]
 const API: GuiApiType<'static> = GuiApiType::WIN32;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const API: GuiApiType<'static> = GuiApiType::COCOA;
+#[cfg(not(any(windows, target_os = "macos")))]
 const API: GuiApiType<'static> = GuiApiType::X11;
 
 const GAIN: u32 = 0;
 const CLOSE: u32 = 1;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const NEST: u32 = 2;
 /// The value the scripted GUI edit sets `gain` to.
 const SCRIPTED_GAIN: f64 = -6.0;
 
@@ -67,7 +81,7 @@ struct Spec {
 	default: f32,
 }
 
-const SPECS: [Spec; 2] = [
+const SPECS: [Spec; 3] = [
 	Spec {
 		name: "gain",
 		min: -60.0,
@@ -80,10 +94,16 @@ const SPECS: [Spec; 2] = [
 		max: 1.0,
 		default: 0.0,
 	},
+	Spec {
+		name: "nest",
+		min: 0.0,
+		max: 1.0,
+		default: 0.0,
+	},
 ];
 
 pub struct Shared {
-	values: [AtomicU32; 2],
+	values: [AtomicU32; 3],
 	/// A scripted gesture waits to be output.
 	script: AtomicBool,
 }
@@ -144,6 +164,8 @@ struct Gui {
 	x11: Option<x11::ChildWindow>,
 	#[cfg(windows)]
 	win32: Option<win32::ChildWindow>,
+	#[cfg(target_os = "macos")]
+	cocoa: Option<cocoa::ChildView>,
 }
 
 pub struct MainThread<'a> {
@@ -293,6 +315,10 @@ impl PluginGuiImpl for MainThread<'_> {
 		if let Some(child) = gui.win32.take() {
 			child.destroy();
 		}
+		#[cfg(target_os = "macos")]
+		if let Some(child) = gui.cocoa.take() {
+			child.destroy();
+		}
 		*gui = Gui::default();
 		self.shown.set(false);
 	}
@@ -331,11 +357,18 @@ impl PluginGuiImpl for MainThread<'_> {
 		if let Some(child) = &gui.win32 {
 			child.resize(size.width, size.height);
 		}
+		#[cfg(target_os = "macos")]
+		if let Some(child) = &mut gui.cocoa {
+			child.set_size(size.width, size.height);
+		}
 		Ok(())
 	}
 
 	fn set_parent(&self, window: Window) -> Result<(), PluginError> {
-		#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
+		#[cfg_attr(
+			not(any(windows, target_os = "linux", target_os = "macos")),
+			allow(unused_mut)
+		)]
 		let mut gui = self.gui.borrow_mut();
 		if !gui.embedded {
 			return Err(PluginError::Message("not an embedded editor"));
@@ -364,11 +397,23 @@ impl PluginGuiImpl for MainThread<'_> {
 			);
 			Ok(())
 		}
-		#[cfg(not(any(windows, target_os = "linux")))]
+		#[cfg(target_os = "macos")]
+		{
+			let parent = window
+				.as_cocoa_nsview()
+				.ok_or(PluginError::Message("not a Cocoa view"))?;
+			let (width, height) = gui.size;
+			gui.cocoa = Some(
+				cocoa::ChildView::create(parent, width, height)
+					.ok_or(PluginError::Message("cannot create the child view"))?,
+			);
+			Ok(())
+		}
+		#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 		{
 			let _ = window;
 			Err(PluginError::Message(
-				"embedding is only implemented on Linux and Windows",
+				"embedding is only implemented on Linux, Windows and macOS",
 			))
 		}
 	}
@@ -440,6 +485,15 @@ impl PluginTimerImpl for MainThread<'_> {
 			if let Some(gui) = self.host.get_extension::<HostGui>() {
 				gui.closed(&self.host, false);
 			}
+		}
+		#[cfg(target_os = "macos")]
+		if tick > 2
+			&& let Some(child) = &mut self.gui.borrow_mut().cocoa
+		{
+			child.tick(cocoa::Controls {
+				close: self.shared.get(CLOSE) > 0.5,
+				nest: self.shared.get(NEST) > 0.5,
+			});
 		}
 	}
 }

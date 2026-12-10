@@ -12,6 +12,16 @@ All notable changes to Cadenza are listed here. The format follows
   plugin's own window on Windows too (it was Linux only), with resizing, HiDPI scaling and
   the window position remembered for the session. Plugins still run inside Cadenza's own
   process on Windows, so a plugin that crashes takes the app with it.
+- **Plugin editor windows on macOS**: "Edit" now opens the plugin's own window on macOS as
+  well. The window belongs to the plugin's sandbox process, so a plugin that crashes still
+  only takes its own window with it. Editors need the default sandboxed plugin hosting;
+  with `CADENZA_PLUGIN_HOSTING=in-process` "Edit" explains why it cannot open.
+
+### Changed
+
+- macOS: the plugin sandbox helper moved inside the app bundle, from `Contents/MacOS` to
+  `Contents/Helpers`, so plugin windows do not show a second Cadenza in the Dock. Plugins
+  that look at the bundle identifier of their host now see none.
 
 ## [0.3.3] - 2026-11-01
 

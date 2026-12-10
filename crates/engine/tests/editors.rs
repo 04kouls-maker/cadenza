@@ -1,10 +1,10 @@
 //! Plugin editors of compiled graphs: every plugin device has an editor handle, and the
 //! edits made in a (scripted, display-free) editor reach the host both while the graph
 //! plays and while the transport is stopped (`Processor::idle`), in-process and
-//! sandboxed.
+//! sandboxed (on macOS only sandboxed plugins have editors: in-process ones refuse).
 
 // Where plugin editors exist (`EDITORS_SUPPORTED`).
-#![cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#![cfg(any(unix, windows))]
 
 mod common;
 mod plugin_support;
@@ -67,12 +67,28 @@ fn scripted_edit(graph: &mut Graph, fx: &Device, playing: bool) {
 	editor.close().unwrap();
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn editor_edits_reach_the_host_while_stopped_and_playing_in_process() {
 	let (mut g, fx) = graph(&PluginHosting::in_process());
 	scripted_edit(&mut g, &fx, false);
 	let (mut g, fx) = graph(&PluginHosting::in_process());
 	scripted_edit(&mut g, &fx, true);
+}
+
+/// macOS: the editor handle of an in-process plugin exists, and opening it explains
+/// that editors need sandboxed hosting.
+#[cfg(target_os = "macos")]
+#[test]
+fn in_process_editors_are_refused_on_macos() {
+	let (mut g, fx) = graph(&PluginHosting::in_process());
+	let editor = g.plugin_editor(fx.id).expect("plugin editor");
+	let err = editor.open("Test GUI — lead").unwrap_err().to_string();
+	assert!(err.contains("need sandboxed plugin hosting"), "{err}");
+	assert!(!editor.is_open());
+	let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+	g.process(&mut l, &mut r);
+	assert!(editor.poll().is_empty());
 }
 
 #[test]

@@ -2,21 +2,11 @@
 //!
 //! Plugin editors are child windows of this thread, so their messages (and
 //! those of the plugins' own timers, popups and dialogs) are dispatched here.
-//! Jobs and services do not run from the loop itself but from the window
-//! procedure of a hidden message-only window: a job posts [`WAKE`] to it and
-//! a timer ticks it. That way they keep running inside *nested* message
-//! loops this thread does not control: the system's modal loop while the
-//! user drags or resizes an editor window, a plugin's popup menu or file
-//! dialog. Without it the app would stall on its next `run_on_main` until
-//! the user lets go.
-//!
-//! Such a nested loop can also start under a plugin call made by a job or a
-//! service, with the state borrowed: [`tick`] then skips (the outer one
-//! finishes the work), which is what keeps jobs from re-entering a plugin.
+//! Jobs and services (`driven.rs`) run from the window procedure of a hidden
+//! message-only window: a job posts [`WAKE`] to it and a timer ticks it, so
+//! they keep running inside nested message loops.
 
-use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,7 +19,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::{PCWSTR, w};
 
-use super::{CALLBACK_POLL, Job, MainState, run_jobs, service};
+use super::driven::{tick, until_due};
+use super::{CALLBACK_POLL, Job};
 
 const CLASS_NAME: PCWSTR = w!("CadenzaPluginMainThread");
 
@@ -38,16 +29,6 @@ const WAKE: u32 = WM_APP + 1;
 
 /// Id of the timer that keeps services running inside nested message loops.
 const TICK_TIMER: usize = 1;
-
-struct Loop {
-	rx: Receiver<Job>,
-	state: MainState,
-}
-
-thread_local! {
-	static LOOP: RefCell<Option<Loop>> = const { RefCell::new(None) };
-	static LAST_TICK: Cell<Option<Instant>> = const { Cell::new(None) };
-}
 
 /// Wakes the plugin main thread from any thread.
 pub(super) struct Waker(isize);
@@ -60,43 +41,6 @@ impl Waker {
 			unsafe { PostMessageW(self.0 as HWND, WAKE, 0, 0) };
 		}
 	}
-}
-
-/// Runs the queued jobs, then one service round. `false` once the job
-/// senders are gone. Does nothing while an outer job or service is running.
-fn tick() -> bool {
-	LOOP.with(|cell| {
-		let Ok(mut guard) = cell.try_borrow_mut() else {
-			return true;
-		};
-		let Some(Loop { rx, state }) = guard.as_mut() else {
-			return false;
-		};
-		LAST_TICK.set(Some(Instant::now()));
-		if !run_jobs(rx, state) {
-			return false;
-		}
-		service(state);
-		true
-	})
-}
-
-/// How long until the next service round is due: the next plugin timer, at
-/// most [`CALLBACK_POLL`] after the previous round.
-fn until_due() -> Duration {
-	let now = Instant::now();
-	let periodic = LAST_TICK.get().map_or(Duration::ZERO, |t| {
-		(t + CALLBACK_POLL).saturating_duration_since(now)
-	});
-	LOOP.with(|cell| {
-		let Ok(guard) = cell.try_borrow() else {
-			return periodic;
-		};
-		guard
-			.as_ref()
-			.and_then(|l| crate::editor::next_deadline(&l.state))
-			.map_or(periodic, |t| t.saturating_duration_since(now).min(periodic))
-	})
 }
 
 unsafe extern "system" fn pump_proc(
@@ -168,12 +112,7 @@ pub(super) fn run(rx: Receiver<Job>, ready: SyncSender<Waker>) {
 	// SAFETY: paired with `OleUninitialize` below, on this thread.
 	let ole = unsafe { OleInitialize(std::ptr::null()) } >= 0;
 	let pump = create_pump_window();
-	LOOP.with(|cell| {
-		*cell.borrow_mut() = Some(Loop {
-			rx,
-			state: MainState::default(),
-		});
-	});
+	super::driven::install(rx);
 	if !pump.is_null() {
 		// SAFETY: a timer on our own window, delivered as `WM_TIMER`.
 		unsafe { SetTimer(pump, TICK_TIMER, CALLBACK_POLL.as_millis() as u32, None) };
@@ -218,7 +157,7 @@ pub(super) fn run(rx: Receiver<Job>, ready: SyncSender<Waker>) {
 	}
 
 	// Plugins go before their thread's OLE state.
-	LOOP.with(|cell| cell.borrow_mut().take());
+	super::driven::uninstall();
 	// SAFETY: our own window, then the OLE state initialized above.
 	unsafe {
 		if !pump.is_null() {

@@ -24,14 +24,14 @@ text documents). We take ideas, never code or assets (clean-room).
 | `cadenza-midi-io` | SMF import (-> undoable `Batch`; MPE files: per-note bends, `mpe_import`) / export (+ MPE: `export_mpe`), hardware MIDI input (midir -> rtrb), recorder | core, model, theory, dsp |
 | `cadenza-engine` | compiles a `Project` into a render graph; offline render/export (mixdown + stems jobs with progress/cancel), mix analysis (`analyze_mix`, `analyze_mix_detailed`), realtime playback (cpal) + live MIDI monitoring, audio input + input monitoring, recording (WAV takes, MIDI), metronome + count-in, rendered copies of audio clips with note edits (`note_render`) | core, model, dsp, audio-io, midi-io, analysis, notes |
 | `cadenza-mcp` | MCP server (rmcp, stdio) exposing the command API as AI tools | model, theory, engine, dsp, audio-io, midi-io |
-| `cadenza-plugin-host` | CLAP (clack) + VST3 hosting, out-of-process scanner, catalog, per-plugin sandbox process (Unix: shm + futex / macOS `os_sync`), plugin editor windows (X11, Win32) | dsp |
+| `cadenza-plugin-host` | CLAP (clack) + VST3 hosting, out-of-process scanner, catalog, per-plugin sandbox process (Unix: shm + futex / macOS `os_sync`), plugin editor windows (X11, Win32, AppKit in the sandbox process) | dsp |
 | `cadenza-agent` | embedded AI producer: provider-agnostic `LlmProvider` tool loop (OpenRouter + generic OpenAI-compatible), budget cap, JSONL transcript; `Agent` (compose from a brief) and `SessionAgent` (in-app chat on a shared session) | model, mcp |
 | `cadenza-update` | update check + self-update from GitHub releases: `check` (`releases/latest`, semver, no prereleases), `detect` -> `InstallKind` (AppImage, install.sh folder, Windows installer, macOS app/dmg, `Manual` for package-manager/dev/read-only), `install` (asset download behind `Fetcher`, `SHA256SUMS` verify; AppImage replaced, folder/bundle staged), `finish` (staged swap with rollback, only after the app quit), `launch` | core |
 | `cadenza-cli` | `cadenza` binary: `update [--check]`, `render`, `export` (mixdown/stems), `collect`, `relink`, `pack`, `unpack`, `analyze`, `play` (`--midi-in --monitor`), `monitor`, `midi-ports`, `import-midi`, `export-midi`, `mcp`, `scan-plugins`, `list-plugins`, `compose`, `chat` (one AI request on a project), `mix` (AI sound-engineer pass: `--target-lufs`, `--reference`, `--notes`, `--dry-run`, `-o`; analysis before/after + changed numbers), `library list|validate|import` (style library packs; MIDI -> pattern), `notes analyze|segment|to-midi|tune|eval|eval-pitch|corpus` (pitch/feature analysis of a file, cached; notes of a file with forced splits; a recording to a .mid (`--hum`, `--bends`, `--key`, `--quantize`, `--algorithm auto|mono|poly|percussive|pitched`, `--mpe`, `--drum-note`); pitch correction rendered to a WAV with before -> after cents per note (`--key` (or `auto`: fitted scale + offset, reason per note), `--center`, `--vibrato`, `--transpose`, `--formant`, `--sibilants`); score a note detector or a pitch tracker; write the synthetic corpus), `tune` (AI tuning engineer on an audio clip: `--clip|--track`, `--key`, `--reference` MIDI clip, `--notes`, `--dry-run`, `-o`), `gui` (starts `cadenza-app`) | all |
 | `cadenza-app` | `cadenza-app` desktop GUI (egui/eframe, wgpu): transport, arrange, piano roll, mixer with live meters, browser (devices/presets/files), inspector, AI producer chat; `AppState` over the shared MCP `Session` | core, model, theory, dsp, engine, mcp, agent, plugin-host, audio-io, midi-io, update |
 | `cadenza-test-plugins` | tiny CLAP/VST3 plugins for tests (gain, sine, crash; routing: sidechain ducker with presets, multi-output; `clap_gui` scripted editor; VST3 gain with a scripted `IPlugView` and an `IUnitInfo` program list) | — |
 
-Future: sandbox on Windows, plugin editors on macOS (NSView), native Wayland plugin GUIs.
+Future: sandbox on Windows, native Wayland plugin GUIs.
 
 ## Platforms, CI and releases
 
@@ -39,7 +39,7 @@ Future: sandbox on Windows, plugin editors on macOS (NSView), native Wayland plu
 |---|---|---|---|
 | build, tests | yes | yes | yes |
 | plugin sandbox | futex | `os_sync_wait_on_address` (14.4+, `dlsym`), else polling | no (`SANDBOX_SUPPORTED` false): `PluginHosting::from_env` = in-process, logged once |
-| plugin editors | X11/XWayland | no (`EDITORS_SUPPORTED` false: inspector "Edit" disabled with a hint, generic controls) | Win32 (`HWND`), in the app's process like the plugins |
+| plugin editors | X11/XWayland | AppKit (`NSView`), sandboxed plugins only: the window belongs to the sandbox process, whose main thread is the plugin's; in-process hosting refuses with an actionable error | Win32 (`HWND`), in the app's process like the plugins |
 | realtime promotion | `SCHED_FIFO`/RealtimeKit | Mach time-constraint policy | `THREAD_PRIORITY_TIME_CRITICAL` |
 | per-user folders | XDG | `~/Library/{Application Support,Caches}` | `%APPDATA%` / `%LOCALAPPDATA%` |
 
@@ -52,15 +52,17 @@ fields), so ids in projects are portable. Repo file names must differ beyond cas
 (`core_pack_file_names_differ_beyond_case`). Sandbox and editor
 integration tests are `#![cfg]`-gated to the platforms that have them; `plugin_support::
 sandboxed()` is in-process on Windows so the parity tests still run. `plugin-host` allows
-dead code off Linux (that plumbing is type-checked, not wired). Cross-check locally without
+dead code on Windows (the sandbox plumbing is type-checked, not wired). Cross-check locally without
 the platform: rustup targets + `cargo check/clippy --target ...` (C build scripts need a
 target C toolchain or a stub `CC_<target>`); CI is the real check.
 CI (`.github/workflows/ci.yml`, toolchain pinned in `RUST_TOOLCHAIN`): Linux fmt/clippy
 `-D warnings`/`cargo test --release` + `cargo deny check` (`deny.toml`: permissive licenses +
 MPL-2.0 + egui's font licenses; Cadenza crates are `GPL-3.0-or-later`, `publish = false`, see `LICENSE`) on every push/PR; Windows and
-macOS clippy + release tests (+ `cargo check --target x86_64-apple-darwin`) only on PRs to
-main/staging, pushes to main, `v*` tags and `workflow_dispatch` (`platforms` input); docs-only
-changes skipped, superseded runs cancelled. No secrets: AI tests use the scripted provider.
+macOS clippy + release tests (+ `cargo check --target x86_64-apple-darwin`, + the plugin editor
+tests again in a debug build, where objc2 checks every AppKit message) only on PRs to
+main/staging, pushes to main, `v*` tags and `workflow_dispatch` (`platforms` input); manual runs
+with `real_plugins` also have `macos-editors` (macos-15 + macos-26: installs Surge XT and opens
+its CLAP and VST3 editors, screenshots as artifacts); docs-only changes skipped, superseded runs cancelled. No secrets: AI tests use the scripted provider.
 Release (`release.yml`, `v*` tags or manual; `packaging/`; every release bumps `[workspace.package] version` and adds its section to `CHANGELOG.md`): Linux tar.gz + AppImage (built on
 ubuntu-22.04), Windows zip (no sandbox binary) + `-setup.exe` (Inno Setup, `packaging/windows/cadenza.iss`,
 `iscc` on the runner, static CRT via `RUSTFLAGS`; fixed `AppId` = in-place upgrades; per-user by
@@ -68,7 +70,9 @@ default in `%LOCALAPPDATA%\Programs\Cadenza` like `install.ps1`, or all users; S
 shortcuts, `.cdz`/`.cdzpack` associations, optional PATH entry; wizard in the app's 10 languages,
 Simplified Chinese `.isl` downloaded by the job), macOS universal `Cadenza.app` (lipo, ad-hoc
 signed) in a dmg; each ships `cadenza`, `cadenza-app`, `cadenza-plugin-scanner` (+
-`cadenza-plugin-sandbox` on Unix) side by side, plus LICENSE/README and the bundled drum samples
+`cadenza-plugin-sandbox` on Unix) side by side (in the mac bundle the sandbox is in
+`Contents/Helpers`, not `Contents/MacOS`: there it would be the app itself to macOS and its
+plugin editor windows a second Dock icon), plus LICENSE/README and the bundled drum samples
 (`assets/samples` -> `samples/`, AppImage `usr/share/cadenza/samples`, mac `Contents/Resources/samples`). Tags publish a GitHub Release
 (prerelease when the tag has a `-suffix`) with `SHA256SUMS` and the installers (`install.sh`:
 Linux/macOS, `install.ps1`: Windows; both read `releases/latest`, verify the checksums and put

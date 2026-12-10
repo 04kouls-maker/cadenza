@@ -27,6 +27,11 @@ pub(crate) struct Envelope<T> {
 	pub body: T,
 }
 
+/// What `EditorOpen` means without the field (a host built before it).
+fn focused() -> bool {
+	true
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Request {
@@ -49,9 +54,12 @@ pub(crate) enum Request {
 	LoadPreset {
 		key: String,
 	},
-	/// Opens (or raises) the plugin's editor window.
+	/// Opens (or raises) the plugin's editor window. `focus`: it takes the
+	/// keyboard (`PluginEditor::open`, not `restore`).
 	EditorOpen {
 		title: String,
+		#[serde(default = "focused")]
+		focus: bool,
 	},
 	EditorClose,
 	/// Editor events since the last poll.
@@ -254,6 +262,7 @@ mod tests {
 				1,
 				Request::EditorOpen {
 					title: "Surge XT — Lead".into(),
+					focus: false,
 				},
 			),
 			(2, Request::EditorPoll),
@@ -266,7 +275,10 @@ mod tests {
 		match read_frame::<Envelope<Request>>(&mut input).unwrap() {
 			Envelope {
 				id: 1,
-				body: Request::EditorOpen { title },
+				body: Request::EditorOpen {
+					title,
+					focus: false,
+				},
 			} => assert_eq!(title, "Surge XT — Lead"),
 			other => panic!("{other:?}"),
 		}

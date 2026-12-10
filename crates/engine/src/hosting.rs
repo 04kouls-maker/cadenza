@@ -97,7 +97,8 @@ pub(crate) fn sandbox_unavailable(options: &SandboxOptions) -> Option<String> {
 	Some(format!(
 		"the plugin sandbox executable was not found at '{}', so third-party plugins run \
 		 inside Cadenza: a crashing plugin would abort the whole render or session. Fix: build \
-		 it with `cargo build --release` (it must sit next to the cadenza executable) or set {} \
+		 it with `cargo build --release` (it must sit next to the cadenza executable, or in \
+		 Contents/Helpers of the macOS app) or set {} \
 		 to its path; set {HOSTING_ENV}=in-process to run plugins in-process on purpose and \
 		 silence this warning",
 		missing.display(),

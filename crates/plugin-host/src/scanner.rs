@@ -32,9 +32,9 @@ pub fn scanner_path() -> Result<PathBuf, PluginError> {
 	locate_executable(SCANNER_ENV, SCANNER_FILE_NAME).map_err(PluginError::ScannerMissing)
 }
 
-/// Finds a helper executable shipped next to the host: `$env` if set, else
-/// `file_name` next to the running executable or in its parent directory.
-/// The error is the path that was expected.
+/// Finds a helper executable shipped with the host: `$env` if set, else
+/// `file_name` in one of the [`helper_candidates`] of the running
+/// executable's directory. The error is the path that was expected.
 pub(crate) fn locate_executable(env: &str, file_name: &str) -> Result<PathBuf, PathBuf> {
 	if let Some(p) = std::env::var_os(env).filter(|p| !p.is_empty()) {
 		let p = PathBuf::from(p);
@@ -42,16 +42,27 @@ pub(crate) fn locate_executable(env: &str, file_name: &str) -> Result<PathBuf, P
 	}
 	let exe = std::env::current_exe().map_err(|_| PathBuf::from(file_name))?;
 	let dir = exe.parent().unwrap_or(Path::new("."));
-	let candidates = [
-		Some(dir.join(file_name)),
-		dir.parent().map(|d| d.join(file_name)),
-	];
-	candidates
-		.iter()
-		.flatten()
+	helper_candidates(dir, file_name)
+		.into_iter()
 		.find(|p| p.is_file())
-		.cloned()
 		.ok_or_else(|| dir.join(file_name))
+}
+
+/// Where a helper of the host in `dir` may be, in order: next to it, in the
+/// parent directory (where Cargo puts binaries relative to test executables),
+/// and on macOS in the `Helpers` folder of the app bundle whose
+/// `Contents/MacOS` is `dir`. The sandbox lives there because an executable
+/// in `Contents/MacOS` *is* the app to macOS: showing a plugin's window from
+/// it would put a second Cadenza in the Dock.
+fn helper_candidates(dir: &Path, file_name: &str) -> Vec<PathBuf> {
+	let mut candidates = vec![dir.join(file_name)];
+	if let Some(parent) = dir.parent() {
+		candidates.push(parent.join(file_name));
+		if cfg!(target_os = "macos") {
+			candidates.push(parent.join("Helpers").join(file_name));
+		}
+	}
+	candidates
 }
 
 /// Why a scan subprocess did not yield descriptors.
@@ -191,6 +202,23 @@ mod tests {
 		assert_eq!(tail_text(b"abc\ndef", 3), "def");
 		assert_eq!(tail_text("ééé".as_bytes(), 3), "é");
 		assert_eq!(tail_text(b"  \n", 10), "");
+	}
+
+	#[test]
+	fn helpers_are_looked_up_next_to_the_host_and_in_the_app_bundle() {
+		let dir = Path::new("/Applications/Cadenza.app/Contents/MacOS");
+		let found = helper_candidates(dir, "cadenza-plugin-sandbox");
+		assert_eq!(
+			found[..2],
+			[
+				dir.join("cadenza-plugin-sandbox"),
+				PathBuf::from("/Applications/Cadenza.app/Contents/cadenza-plugin-sandbox"),
+			]
+		);
+		let helpers =
+			PathBuf::from("/Applications/Cadenza.app/Contents/Helpers/cadenza-plugin-sandbox");
+		assert_eq!(found.contains(&helpers), cfg!(target_os = "macos"));
+		assert_eq!(found.len(), if cfg!(target_os = "macos") { 3 } else { 2 });
 	}
 
 	#[test]

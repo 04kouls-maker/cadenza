@@ -83,6 +83,9 @@ struct Strip {
 	drag: Option<DragAnchor>,
 }
 
+/// What a plugin embeds into: the X11 window below the title strip.
+pub(crate) type Content = Window;
+
 /// A newly created editor window: the outer one (titled, carries the strip).
 /// Its embedding child (below the strip) is looked up with
 /// [`Display::content_window`] when a plugin is ready to attach to it.

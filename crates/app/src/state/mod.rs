@@ -2228,16 +2228,25 @@ impl AppState {
 	/// [`edits::devices_added`]). A built-in opens its floating window; a plugin opens its
 	/// own editor window — queued until the device reaches the player if the edit is still
 	/// reloading, same as the inspector's Edit — except where plugin editors are not
-	/// supported at all (`EDITORS_SUPPORTED` false), where it is left to the generic controls
-	/// (no notice, unlike an explicit Edit click). Never called for the AI, MCP tools, undo/
-	/// redo, project load, import or a preset replacing a device.
+	/// supported at all (`EDITORS_SUPPORTED` false, or in-process plugin hosting on macOS),
+	/// where it is left to the generic controls (no notice, unlike an explicit Edit click).
+	/// Never called for the AI, MCP tools, undo/redo, project load, import or a preset
+	/// replacing a device.
 	fn open_added_device(&mut self, added: &[DeviceRef]) {
 		let Some(&r) = added.last() else { return };
 		if self.has_device_editor(r) {
 			self.open_device_editor(r);
-		} else if cadenza_engine::EDITORS_SUPPORTED && self.is_plugin(r.device) {
+		} else if self.plugin_editors_available() && self.is_plugin(r.device) {
 			self.open_plugin_editor(r.device);
 		}
+	}
+
+	/// Whether a plugin's own editor window can open here: macOS has them for sandboxed
+	/// plugins only (an explicit Edit there explains why).
+	fn plugin_editors_available(&self) -> bool {
+		let in_process =
+			self.session().plugin_hosting().mode == cadenza_engine::HostingMode::InProcess;
+		cadenza_engine::EDITORS_SUPPORTED && !(cfg!(target_os = "macos") && in_process)
 	}
 
 	/// What the user did in plugin editors (from the player): gestures become commands.

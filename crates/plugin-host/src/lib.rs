@@ -16,16 +16,13 @@
 //! the event loop of plugin editor windows ([`editor`], [`PluginEditor`]).
 //!
 //! Platforms: hosting, scanning and the catalog work everywhere; the sandbox
-//! needs Unix ([`SANDBOX_SUPPORTED`]) and editor windows X11 (Linux/BSD) or
-//! Windows ([`EDITORS_SUPPORTED`]).
+//! needs Unix ([`SANDBOX_SUPPORTED`]) and editor windows X11 (Linux/BSD),
+//! Windows or macOS ([`EDITORS_SUPPORTED`]; on macOS for sandboxed instances
+//! only, whose process gives its main thread to the plugin).
 
-// Elsewhere the sandbox transport, the X11 editor windows and the fd event
-// loop they share are compiled (type-checked) but not wired up (Windows has
-// its own editor windows and message loop, macOS no editors).
-#![cfg_attr(
-	not(all(unix, not(target_os = "macos"))),
-	allow(dead_code, unused_imports)
-)]
+// On Windows the sandbox transport and the fd event loop are compiled
+// (type-checked) but not wired up.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 pub mod catalog;
 pub mod clap;

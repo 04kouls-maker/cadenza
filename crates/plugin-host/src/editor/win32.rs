@@ -235,6 +235,9 @@ unsafe extern "system" fn window_proc(
 	}
 }
 
+/// What a plugin embeds into: the `HWND` of the editor window itself.
+pub(crate) type Content = Window;
+
 /// A newly created editor window. Its client area is the plugin's content
 /// area, so [`Display::content_window`] returns the same handle.
 pub(crate) struct EditorWindow {

@@ -15,6 +15,12 @@
 //! On Windows the thread runs a Win32 message loop instead (`win32.rs`):
 //! editor windows are its child windows, and jobs and services are driven by
 //! messages so they keep running inside nested (modal) loops.
+//!
+//! On macOS a plugin's windows must live on the main thread of their
+//! process. The sandbox child therefore *adopts* its main thread as the
+//! plugin main thread ([`adopt_process_main_thread`], `macos.rs`: the main
+//! run loop, later AppKit's); in any other process the spawned thread and its
+//! `poll` loop are used as on other Unix systems, without editors.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,8 +32,27 @@ use crate::clap::ClapState;
 use crate::error::PluginError;
 use crate::vst3::Vst3State;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod driven;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod win32;
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::Adopted;
+
+/// An editor teardown put off until the plugin's own modal dialog, sheet or
+/// menu has ended (see [`crate::editor::close_editor`]).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingClose {
+	pub owner: Owner,
+	/// The user closed the window: report it to the host once torn down.
+	pub by_user: bool,
+	/// What would be torn down no longer exists.
+	pub gone: bool,
+}
 
 /// The instance whose editor one of our windows holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,16 +64,18 @@ pub(crate) enum Owner {
 /// Windowing state of the main thread.
 #[derive(Default)]
 pub(crate) struct GuiState {
-	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	#[cfg(any(unix, windows))]
 	display: Option<std::rc::Rc<crate::editor::platform::Display>>,
 	/// Our top-level editor windows.
 	pub windows: HashMap<crate::editor::WindowId, Owner>,
+	#[cfg(target_os = "macos")]
+	pub pending_close: Vec<PendingClose>,
 }
 
 impl GuiState {
-	/// The window layer (the X server connection, or the window class on
-	/// Windows), opened on first use.
-	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	/// The window layer (the X server connection, the window class on
+	/// Windows, AppKit on macOS), opened on first use.
+	#[cfg(any(unix, windows))]
 	pub fn display(&mut self) -> Result<std::rc::Rc<crate::editor::platform::Display>, String> {
 		if let Some(d) = &self.display {
 			return Ok(d.clone());
@@ -58,13 +85,13 @@ impl GuiState {
 		Ok(d)
 	}
 
-	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	#[cfg(any(unix, windows))]
 	pub fn connected(&self) -> Option<std::rc::Rc<crate::editor::platform::Display>> {
 		self.display.clone()
 	}
 
 	/// Drops a broken connection (the next editor reconnects).
-	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	#[cfg(any(unix, windows))]
 	pub fn forget_display(&mut self) {
 		self.display = None;
 	}
@@ -83,10 +110,20 @@ type Job = Box<dyn FnOnce(&mut MainState) + Send>;
 /// Longest sleep between two services of plugin callbacks.
 const CALLBACK_POLL: Duration = Duration::from_millis(15);
 
+/// How a Unix plugin main thread is woken up for a new job.
+#[cfg(unix)]
+enum Wake {
+	/// The spawned thread: a byte on the pipe its `poll` waits on.
+	Pipe(std::os::fd::OwnedFd),
+	/// The adopted process main thread: its run-loop source.
+	#[cfg(target_os = "macos")]
+	RunLoop(macos::Waker),
+}
+
 struct MainThread {
 	jobs: Sender<Job>,
 	#[cfg(unix)]
-	wake: std::os::fd::OwnedFd,
+	wake: Wake,
 	#[cfg(windows)]
 	wake: win32::Waker,
 }
@@ -94,20 +131,45 @@ struct MainThread {
 impl MainThread {
 	fn wake(&self) {
 		#[cfg(unix)]
-		{
-			use std::os::fd::AsRawFd;
-			let byte = 1u8;
-			// SAFETY: one byte from a valid buffer to our own non-blocking pipe;
-			// a full pipe (EAGAIN) already guarantees a wake-up.
-			unsafe { libc::write(self.wake.as_raw_fd(), (&raw const byte).cast(), 1) };
+		match &self.wake {
+			Wake::Pipe(pipe) => {
+				use std::os::fd::AsRawFd;
+				let byte = 1u8;
+				// SAFETY: one byte from a valid buffer to our own non-blocking
+				// pipe; a full pipe (EAGAIN) already guarantees a wake-up.
+				unsafe { libc::write(pipe.as_raw_fd(), (&raw const byte).cast(), 1) };
+			}
+			#[cfg(target_os = "macos")]
+			Wake::RunLoop(waker) => waker.wake(),
 		}
 		#[cfg(windows)]
 		self.wake.wake();
 	}
 }
 
+static THREAD: OnceLock<MainThread> = OnceLock::new();
+
+/// Makes the calling thread, the main thread of this process, the plugin
+/// main thread: every job runs there once the returned loop is run. Must be
+/// called before anything used a plugin (which would have spawned the usual
+/// thread). For the sandbox child.
+#[cfg(target_os = "macos")]
+pub(crate) fn adopt_process_main_thread() -> Result<Adopted, String> {
+	if THREAD.get().is_some() {
+		return Err("the plugin main thread is already running".into());
+	}
+	let (tx, rx) = mpsc::channel::<Job>();
+	let (adopted, waker) = macos::adopt(rx)?;
+	THREAD
+		.set(MainThread {
+			jobs: tx,
+			wake: Wake::RunLoop(waker),
+		})
+		.map_err(|_| "the plugin main thread is already running".to_string())?;
+	Ok(adopted)
+}
+
 fn main_thread() -> &'static MainThread {
-	static THREAD: OnceLock<MainThread> = OnceLock::new();
 	THREAD.get_or_init(|| {
 		let (tx, rx) = mpsc::channel::<Job>();
 		#[cfg(unix)]
@@ -119,7 +181,7 @@ fn main_thread() -> &'static MainThread {
 				.expect("spawn plugin main thread");
 			MainThread {
 				jobs: tx,
-				wake: write,
+				wake: Wake::Pipe(write),
 			}
 		}
 		#[cfg(windows)]
