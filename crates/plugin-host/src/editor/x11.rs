@@ -44,19 +44,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{font, geometry};
-
-/// Something the window manager or the user did to one of our windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WindowEvent {
-	/// The plugin's content area now has this size (user resize of the
-	/// outer window minus the strip, or our own request echoed back).
-	Resized { width: u32, height: u32 },
-	/// The user asked to close the window (close button, strip's × button).
-	CloseRequested,
-	/// The window is gone.
-	Destroyed,
-}
+use super::{WindowEvent, font, geometry};
 
 /// Host-drawn strip colors (dark, matching the app's theme).
 const STRIP_BG: u32 = 0x1b_1e24;

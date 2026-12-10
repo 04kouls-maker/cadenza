@@ -4,6 +4,15 @@ All notable changes to Cadenza are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Plugin editor windows on Windows**: "Edit" on a CLAP or VST3 device now opens the
+  plugin's own window on Windows too (it was Linux only), with resizing, HiDPI scaling and
+  the window position remembered for the session. Plugins still run inside Cadenza's own
+  process on Windows, so a plugin that crashes takes the app with it.
+
 ## [0.3.3] - 2026-11-01
 
 Cadenza now tells you when a new version is out and can install it for you, and there is a

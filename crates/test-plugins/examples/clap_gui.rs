@@ -6,11 +6,12 @@
 //! - 1 `close` (0..1): above 0.5 while the editor is shown, the plugin closes
 //!   its (floating) window on its own, as a user clicking its close button.
 //!
-//! Editor (`gui` extension):
-//! - X11 floating windows are "supported" without touching any display (the
+//! Editor (`gui` extension; the `x11` API, or `win32` on Windows):
+//! - Floating windows are "supported" without touching any display (the
 //!   window is imaginary), so editor plumbing is testable headless; setting
 //!   `CADENZA_TEST_GUI_EMBED=1` withdraws floating support, and the embedded
-//!   mode then creates a real 300x200 X11 child window (needs a display).
+//!   mode then creates a real 300x200 child window (an X11 one, which needs a
+//!   display, or a Win32 one).
 //! - Showing the editor registers a 10 ms host timer (timer-support). On its
 //!   first tick the plugin scripts a GUI edit: it asks for a parameter flush
 //!   and outputs `gesture begin(0)`, `value(0, -6 dB)`, `gesture end(0)` from
@@ -47,6 +48,12 @@ use clack_plugin::events::spaces::CoreEventSpace;
 use clack_plugin::prelude::*;
 use clack_plugin::stream::{InputStream, OutputStream};
 use clack_plugin::utils::Cookie;
+
+/// The windowing API of this OS.
+#[cfg(windows)]
+const API: GuiApiType<'static> = GuiApiType::WIN32;
+#[cfg(not(windows))]
+const API: GuiApiType<'static> = GuiApiType::X11;
 
 const GAIN: u32 = 0;
 const CLOSE: u32 = 1;
@@ -135,6 +142,8 @@ struct Gui {
 	size: (u32, u32),
 	#[cfg(target_os = "linux")]
 	x11: Option<x11::ChildWindow>,
+	#[cfg(windows)]
+	win32: Option<win32::ChildWindow>,
 }
 
 pub struct MainThread<'a> {
@@ -249,12 +258,12 @@ impl PluginGuiImpl for MainThread<'_> {
 		// through the same env var: by default only the imaginary floating
 		// window is offered (headless-testable); `CADENZA_TEST_GUI_EMBED=1`
 		// withdraws it and offers the real embedded window instead.
-		configuration.api_type == GuiApiType::X11 && configuration.is_floating == floating_allowed()
+		configuration.api_type == API && configuration.is_floating == floating_allowed()
 	}
 
 	fn get_preferred_api(&self) -> Option<GuiConfiguration<'_>> {
 		Some(GuiConfiguration {
-			api_type: GuiApiType::X11,
+			api_type: API,
 			is_floating: floating_allowed(),
 		})
 	}
@@ -279,6 +288,10 @@ impl PluginGuiImpl for MainThread<'_> {
 		#[cfg(target_os = "linux")]
 		if let Some(child) = gui.x11.take() {
 			child.destroy(&self.host);
+		}
+		#[cfg(windows)]
+		if let Some(child) = gui.win32.take() {
+			child.destroy();
 		}
 		*gui = Gui::default();
 		self.shown.set(false);
@@ -314,11 +327,15 @@ impl PluginGuiImpl for MainThread<'_> {
 		if let Some(child) = &gui.x11 {
 			child.resize(size.width, size.height);
 		}
+		#[cfg(windows)]
+		if let Some(child) = &gui.win32 {
+			child.resize(size.width, size.height);
+		}
 		Ok(())
 	}
 
 	fn set_parent(&self, window: Window) -> Result<(), PluginError> {
-		#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+		#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
 		let mut gui = self.gui.borrow_mut();
 		if !gui.embedded {
 			return Err(PluginError::Message("not an embedded editor"));
@@ -335,11 +352,23 @@ impl PluginGuiImpl for MainThread<'_> {
 			);
 			Ok(())
 		}
-		#[cfg(not(target_os = "linux"))]
+		#[cfg(windows)]
+		{
+			let parent = window
+				.as_win32_hwnd()
+				.ok_or(PluginError::Message("not a Win32 window"))?;
+			let (width, height) = gui.size;
+			gui.win32 = Some(
+				win32::ChildWindow::create(parent, width, height)
+					.ok_or(PluginError::Message("cannot create the Win32 child window"))?,
+			);
+			Ok(())
+		}
+		#[cfg(not(any(windows, target_os = "linux")))]
 		{
 			let _ = window;
 			Err(PluginError::Message(
-				"embedding is only implemented on Linux",
+				"embedding is only implemented on Linux and Windows",
 			))
 		}
 	}
@@ -492,6 +521,65 @@ mod x11 {
 			}
 			let _ = self.conn.destroy_window(self.window);
 			let _ = self.conn.flush();
+		}
+	}
+}
+
+#[cfg(windows)]
+mod win32 {
+	use std::ffi::c_void;
+	use windows_sys::Win32::Foundation::HWND;
+	use windows_sys::Win32::UI::WindowsAndMessaging::{
+		CreateWindowExW, DestroyWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+		WS_CHILD, WS_VISIBLE,
+	};
+	use windows_sys::core::w;
+
+	/// The test editor: a plain (system "STATIC" class) child window. Kept as
+	/// an integer so the plugin's state stays `Send`.
+	pub struct ChildWindow(isize);
+
+	impl ChildWindow {
+		pub fn create(parent: *mut c_void, width: u32, height: u32) -> Option<Self> {
+			// SAFETY: a child of the live window the host passed, created on
+			// the plugin main thread.
+			let hwnd = unsafe {
+				CreateWindowExW(
+					0,
+					w!("STATIC"),
+					std::ptr::null(),
+					WS_CHILD | WS_VISIBLE,
+					0,
+					0,
+					width as i32,
+					height as i32,
+					parent as HWND,
+					std::ptr::null_mut(),
+					std::ptr::null_mut(),
+					std::ptr::null(),
+				)
+			};
+			(!hwnd.is_null()).then_some(Self(hwnd as isize))
+		}
+
+		pub fn resize(&self, width: u32, height: u32) {
+			// SAFETY: our own window (the call fails if it is already gone).
+			unsafe {
+				SetWindowPos(
+					self.0 as HWND,
+					std::ptr::null_mut(),
+					0,
+					0,
+					width as i32,
+					height as i32,
+					SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+				)
+			};
+		}
+
+		pub fn destroy(self) {
+			// SAFETY: our own window (the call fails if it is already gone).
+			unsafe { DestroyWindow(self.0 as HWND) };
 		}
 	}
 }

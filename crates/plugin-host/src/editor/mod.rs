@@ -10,13 +10,17 @@
 //! descriptors plugins register (CLAP posix-fd-support, VST3 `IRunLoop` event
 //! handlers) and runs their timers (CLAP timer-support, VST3 `IRunLoop`
 //! timers) between jobs, so editors stay responsive while audio runs on its
-//! own thread.
+//! own thread. On Windows the same thread runs a Win32 message loop instead
+//! (it waits on a wake-up event and the thread's message queue), which
+//! dispatches the messages of the editor windows and of the plugins' own
+//! child windows and timers.
 //!
-//! Windows: CLAP plugins that can open a floating window of their own get
-//! one; otherwise (and for every VST3 plugin) the editor is embedded into a
-//! top-level X11 window Cadenza creates (`x11.rs`; XWayland on Wayland). Both
-//! sides of resizing are handled (plugin requests, user resizes when the
-//! plugin allows them) and the close button closes the editor.
+//! Editor windows: the editor is embedded into a top-level window Cadenza
+//! creates, an X11 one on Linux/BSD (`x11.rs`; XWayland on Wayland) and a
+//! Win32 one on Windows (`win32.rs`); CLAP plugins that cannot embed get a
+//! floating window of their own instead. Both sides of resizing are handled
+//! (plugin requests, user resizes when the plugin allows them) and the close
+//! button closes the editor.
 //!
 //! # Parameter feedback
 //!
@@ -39,6 +43,38 @@
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) mod x11;
+
+#[cfg(windows)]
+pub(crate) mod win32;
+
+/// The window layer of this OS (`Display`, `EditorWindow`).
+#[cfg(windows)]
+pub(crate) use win32 as platform;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use x11 as platform;
+
+/// What identifies one of our top-level editor windows: an X11 window id, or
+/// an `HWND` on Windows.
+#[cfg(windows)]
+pub(crate) type WindowId = isize;
+#[cfg(not(windows))]
+pub(crate) type WindowId = u32;
+
+/// Something the window manager or the user did to one of our windows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WindowEvent {
+	/// The plugin's content area now has this size (a user resize of the
+	/// window minus our decorations, or our own request echoed back).
+	Resized { width: u32, height: u32 },
+	/// The user asked to close the window (its close button).
+	CloseRequested,
+	/// The window is gone.
+	Destroyed,
+	/// The window moved to a monitor with another scale factor (1.0 = 96
+	/// dpi): the plugin has to be told and asked for its new size.
+	#[cfg(windows)]
+	ScaleChanged { scale: f64 },
+}
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) mod font;
@@ -332,15 +368,14 @@ use crate::main_thread::{MainState, Owner};
 /// One main-thread service round: window events, then every instance's GUI
 /// requests, timers and edits.
 pub(crate) fn service(main: &mut MainState) {
-	#[cfg(all(unix, not(target_os = "macos")))]
+	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 	service_windows(main);
 	crate::clap::editor::service(main);
 	crate::vst3::editor::service(main);
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 fn service_windows(main: &mut MainState) {
-	use x11::WindowEvent;
 	let Some(display) = main.gui.connected() else {
 		return;
 	};
@@ -348,7 +383,7 @@ fn service_windows(main: &mut MainState) {
 		Ok(events) => events,
 		Err(_) => {
 			// The X server went away: every embedded editor is gone.
-			let windows: Vec<(u32, Owner)> = main.gui.windows.drain().collect();
+			let windows: Vec<(WindowId, Owner)> = main.gui.windows.drain().collect();
 			main.gui.forget_display();
 			windows
 				.into_iter()
@@ -421,11 +456,11 @@ pub(crate) fn dispatch_fds(main: &mut MainState, ready: &[(i32, i16, FdOwner)]) 
 
 /// Window positions remembered per plugin id for the life of this process
 /// (phase 11's title strip: "put it back where I left it" within a session).
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 static LAST_POSITION: std::sync::LazyLock<Mutex<HashMap<String, (i32, i32)>>> =
 	std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 pub(crate) fn remembered_position(plugin_id: &str) -> Option<(i32, i32)> {
 	LAST_POSITION
 		.lock()
@@ -434,7 +469,7 @@ pub(crate) fn remembered_position(plugin_id: &str) -> Option<(i32, i32)> {
 		.copied()
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 pub(crate) fn remember_position(plugin_id: &str, pos: (i32, i32)) {
 	LAST_POSITION
 		.lock()
@@ -445,29 +480,29 @@ pub(crate) fn remember_position(plugin_id: &str, pos: (i32, i32)) {
 /// Height in pixels of the host-drawn title strip on top of every embedded
 /// editor window: the X11 window reported by [`find_window`] (and seen by a
 /// window manager) is the plugin's content size plus this. `0` on OSes
-/// without the strip.
+/// without the strip (Windows draws its own caption around the content).
 #[cfg(all(unix, not(target_os = "macos")))]
 pub const TITLE_STRIP_HEIGHT: u32 = geometry::STRIP_HEIGHT;
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 pub const TITLE_STRIP_HEIGHT: u32 = 0;
 
 /// Whether plugin editors can be shown on this OS at all.
-pub const EDITORS_SUPPORTED: bool = cfg!(all(unix, not(target_os = "macos")));
+pub const EDITORS_SUPPORTED: bool = cfg!(any(windows, all(unix, not(target_os = "macos"))));
 
 /// Why editors cannot be shown here (other OSes).
-#[cfg(not(all(unix, not(target_os = "macos"))))]
-pub(crate) const UNSUPPORTED: &str = "plugin editor windows are only implemented on Linux (X11/XWayland) so far; \
-	 use the generic parameter controls instead";
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+pub(crate) const UNSUPPORTED: &str = "plugin editor windows are only implemented on Linux (X11/XWayland) and Windows so \
+	 far; use the generic parameter controls instead";
 
-/// The size of the top-level window titled exactly `title` on the X server
-/// (`$DISPLAY`), or `None` when there is none. For tests and diagnostics;
-/// `Err` without an X server.
+/// The size of the top-level editor window titled exactly `title` (on the X
+/// server of `$DISPLAY`, or on the Windows desktop), or `None` when there is
+/// none. For tests and diagnostics; `Err` without an X server.
 pub fn find_window(title: &str) -> Result<Option<(u32, u32)>, String> {
-	#[cfg(all(unix, not(target_os = "macos")))]
+	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 	{
-		x11::find_window_titled(title)
+		platform::find_window_titled(title)
 	}
-	#[cfg(not(all(unix, not(target_os = "macos"))))]
+	#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 	{
 		let _ = title;
 		Err(UNSUPPORTED.into())

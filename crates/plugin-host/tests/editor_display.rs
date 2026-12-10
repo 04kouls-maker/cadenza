@@ -9,7 +9,7 @@
 //! GUI edits, plugin-initiated resizes and timers end to end; installed
 //! plugins (Surge XT and LSP, CLAP and VST3) are opened if present.
 
-// Plugin editors are X11-only for now (`EDITORS_SUPPORTED`).
+// The X11 editor windows (the Win32 ones are covered by `editor_windows.rs`).
 #![cfg(all(unix, not(target_os = "macos")))]
 
 mod common;

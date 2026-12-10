@@ -129,7 +129,7 @@ OS keyring. Each request is capped by a configurable budget and lands as one und
 |---|---|---|---|
 | App, CLI, recording | ✅ | ✅ | ✅ |
 | CLAP / VST3 plugins | ✅ sandboxed | ✅ sandboxed | ✅ in-process |
-| Plugin editor windows | ✅ X11 / XWayland | planned | planned |
+| Plugin editor windows | ✅ X11 / XWayland | planned | ✅ |
 
 ## Build from source
 

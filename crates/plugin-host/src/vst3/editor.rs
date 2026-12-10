@@ -1,6 +1,7 @@
-//! VST3 editors (`IPlugView` embedded with `X11EmbedWindowID`), the plug
-//! frame / Linux `IRunLoop` they use, and the controller side of parameter
-//! feedback (GUI edits reported, host values mirrored into the controller).
+//! VST3 editors (`IPlugView` embedded with `X11EmbedWindowID`, or `HWND` on
+//! Windows), the plug frame / Linux `IRunLoop` they use, and the controller
+//! side of parameter feedback (GUI edits reported, host values mirrored into
+//! the controller).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,6 +27,17 @@ use crate::main_thread::MainState;
 
 /// Shortest timer period granted to plugins.
 const MIN_TIMER_PERIOD: Duration = Duration::from_millis(5);
+
+/// The kind of parent window editors are attached to on this OS.
+#[cfg(windows)]
+const PLATFORM_TYPE: vst3::Steinberg::FIDString = vst3::Steinberg::kPlatformTypeHWND;
+#[cfg(all(unix, not(target_os = "macos")))]
+const PLATFORM_TYPE: vst3::Steinberg::FIDString = vst3::Steinberg::kPlatformTypeX11EmbedWindowID;
+
+#[cfg(windows)]
+const NOT_EMBEDDABLE: &str = "the plugin's editor cannot be embedded into a Windows (HWND) window";
+#[cfg(all(unix, not(target_os = "macos")))]
+const NOT_EMBEDDABLE: &str = "the plugin's editor cannot be embedded into an X11 window";
 
 // ----------------------------------------------------------------- mirror
 
@@ -109,10 +121,10 @@ struct FrameState {
 	timers: Vec<TimerEntry>,
 	handlers: Vec<(ComPtr<IEventHandler>, FileDescriptor)>,
 	/// Our window and its current client size.
-	window: u32,
+	window: crate::editor::WindowId,
 	size: (u32, u32),
-	#[cfg(all(unix, not(target_os = "macos")))]
-	display: Option<std::rc::Rc<crate::editor::x11::Display>>,
+	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	display: Option<std::rc::Rc<crate::editor::platform::Display>>,
 }
 
 /// `IPlugFrame` + `IRunLoop` given to a view (through `setFrame`; plugins
@@ -180,14 +192,25 @@ impl IPlugFrameTrait for PlugFrame {
 			if w == 0 || h == 0 {
 				return kInvalidArgument;
 			}
-			{
+			#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+			let target = {
 				let mut state = self.lock();
 				state.size = (w, h);
-				#[cfg(all(unix, not(target_os = "macos")))]
-				if let Some(d) = &state.display {
-					d.set_size_hints(state.window, w, h, true);
-					d.resize(state.window, w, h);
-				}
+				state.display.clone().map(|d| (d, state.window))
+			};
+			#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+			{
+				self.lock().size = (w, h);
+			}
+			// Outside the lock: resizing a Win32 window runs its window
+			// procedure before returning.
+			#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+			if let Some((d, window)) = target {
+				// X11 only: lift the fixed-size hints so the window manager
+				// lets the window follow.
+				#[cfg(not(windows))]
+				d.set_size_hints(window, w, h, true);
+				d.resize(window, w, h);
 			}
 			// The SDK contract: the host resizes its window, then tells the view.
 			let mut rect = ViewRect {
@@ -275,8 +298,34 @@ fn rect_size(r: &ViewRect) -> (u32, u32) {
 pub(crate) struct Vst3Editor {
 	view: ComPtr<IPlugView>,
 	frame: ComWrapper<PlugFrame>,
-	window: u32,
+	window: crate::editor::WindowId,
 	resizable: bool,
+}
+
+/// Tells a view the scale factor of the monitor it is shown on (1.0 = 96
+/// dpi), for those that support it: it then sizes itself in physical pixels.
+#[cfg(windows)]
+fn set_content_scale(view: &ComPtr<IPlugView>, scale: f64) {
+	use vst3::Steinberg::{IPlugViewContentScaleSupport, IPlugViewContentScaleSupportTrait};
+	if let Some(support) = view.cast::<IPlugViewContentScaleSupport>() {
+		// SAFETY: main-thread view call.
+		unsafe { support.setContentScaleFactor(scale as f32) };
+	}
+}
+
+/// The size a view reports, if it reports a usable one.
+#[cfg(windows)]
+fn view_size(view: &ComPtr<IPlugView>) -> Option<(u32, u32)> {
+	let mut rect = ViewRect {
+		left: 0,
+		top: 0,
+		right: 0,
+		bottom: 0,
+	};
+	// SAFETY: valid out-parameter.
+	let r = unsafe { view.getSize(&mut rect) };
+	let (w, h) = rect_size(&rect);
+	((r == kResultOk || r == kResultTrue) && w != 0 && h != 0).then_some((w, h))
 }
 
 impl Vst3Editor {
@@ -289,14 +338,14 @@ impl Vst3Editor {
 			self.view.setFrame(std::ptr::null_mut());
 		}
 		self.frame.clear();
-		#[cfg(all(unix, not(target_os = "macos")))]
+		#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 		{
 			let display = self.frame.lock().display.take();
 			if destroy_window && let Some(d) = display {
 				d.destroy(self.window);
 			}
 		}
-		#[cfg(not(all(unix, not(target_os = "macos"))))]
+		#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 		let _ = destroy_window;
 	}
 }
@@ -313,7 +362,7 @@ impl Drop for Vst3Plugin {
 
 /// Opens (or raises and retitles) the editor of instance `key`.
 pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), String> {
-	#[cfg(all(unix, not(target_os = "macos")))]
+	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 	{
 		let plugin = main
 			.vst3
@@ -337,13 +386,19 @@ pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), St
 			.ok_or("the plugin has no editor view")?;
 		// SAFETY: plain view queries on the main thread.
 		unsafe {
-			if view.isPlatformTypeSupported(vst3::Steinberg::kPlatformTypeX11EmbedWindowID)
-				!= kResultTrue
-			{
-				return Err("the plugin's editor cannot be embedded into an X11 window".into());
+			if view.isPlatformTypeSupported(PLATFORM_TYPE) != kResultTrue {
+				return Err(NOT_EMBEDDABLE.into());
 			}
 		}
 		let display = main.gui.display()?;
+		let plugin_id = plugin
+			.attachment
+			.as_ref()
+			.map(|a| a.shared.plugin_id.clone())
+			.unwrap_or_else(|| format!("vst3:{key}"));
+		// Before the size query: the view answers in pixels at this scale.
+		#[cfg(windows)]
+		set_content_scale(&view, display.scale_for(&plugin_id));
 		let mut rect = ViewRect {
 			left: 0,
 			top: 0,
@@ -358,11 +413,6 @@ pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), St
 		let (w, h) = if w == 0 || h == 0 { (800, 600) } else { (w, h) };
 		// SAFETY: plain view query.
 		let resizable = unsafe { view.canResize() } == kResultTrue;
-		let plugin_id = plugin
-			.attachment
-			.as_ref()
-			.map(|a| a.shared.plugin_id.clone())
-			.unwrap_or_else(|| format!("vst3:{key}"));
 		let window = display.create_window(title, &plugin_id, w, h, resizable)?;
 		let Some(content) = display.content_window(window.top) else {
 			display.destroy(window.top);
@@ -382,13 +432,11 @@ pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), St
 			.as_com_ref::<IPlugFrame>()
 			.map_or(std::ptr::null_mut(), |r| r.as_ptr());
 		// SAFETY: the frame outlives the view's use of it (cleared in teardown);
-		// `content` is a live X11 window id, passed as the platform handle.
+		// `content` is a live window (X11 id or `HWND`), passed as the
+		// platform handle.
 		let attached = unsafe {
 			view.setFrame(frame_ptr);
-			view.attached(
-				content as usize as *mut std::ffi::c_void,
-				vst3::Steinberg::kPlatformTypeX11EmbedWindowID,
-			)
+			view.attached(content as usize as *mut std::ffi::c_void, PLATFORM_TYPE)
 		};
 		if attached != kResultOk {
 			// SAFETY: undo `setFrame` before releasing the view.
@@ -411,7 +459,7 @@ pub(crate) fn open(main: &mut MainState, key: u64, title: &str) -> Result<(), St
 		plugin.sync_mirror();
 		Ok(())
 	}
-	#[cfg(not(all(unix, not(target_os = "macos"))))]
+	#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 	{
 		let _ = (main, key, title);
 		Err(crate::editor::UNSUPPORTED.into())
@@ -449,12 +497,34 @@ fn closed_by_user(main: &mut MainState, key: u64, destroy_window: bool) {
 	}
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) fn window_event(main: &mut MainState, key: u64, event: crate::editor::x11::WindowEvent) {
-	use crate::editor::x11::WindowEvent;
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+pub(crate) fn window_event(main: &mut MainState, key: u64, event: crate::editor::WindowEvent) {
+	use crate::editor::WindowEvent;
 	match event {
 		WindowEvent::CloseRequested => closed_by_user(main, key, true),
 		WindowEvent::Destroyed => closed_by_user(main, key, false),
+		#[cfg(windows)]
+		WindowEvent::ScaleChanged { scale } => {
+			let Some(editor) = main
+				.vst3
+				.instances
+				.get(&key)
+				.and_then(|p| p.editor.as_ref())
+			else {
+				return;
+			};
+			set_content_scale(&editor.view, scale);
+			// Its size in pixels follows the scale (unless it already asked
+			// for it through `resizeView`).
+			let Some(size) = view_size(&editor.view) else {
+				return;
+			};
+			if std::mem::replace(&mut editor.frame.lock().size, size) != size
+				&& let Some(d) = main.gui.connected()
+			{
+				d.resize(editor.window, size.0, size.1);
+			}
+		}
 		WindowEvent::Resized { width, height } => {
 			let Some(editor) = main
 				.vst3

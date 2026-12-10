@@ -14,8 +14,9 @@
 //! controller state is the 4 bytes `CTRL`.
 //!
 //! Editor: `createView("editor")` returns a view that accepts
-//! `X11EmbedWindowID` parents (it draws nothing). Once attached it registers a
-//! 10 ms timer on the frame's `IRunLoop`; the first tick scripts a GUI edit
+//! `X11EmbedWindowID` parents (`HWND` ones on Windows; it draws nothing). Once
+//! attached it registers a 10 ms timer on the frame's `IRunLoop` (which the
+//! host offers on every OS); the first tick scripts a GUI edit
 //! (`beginEdit(0)`, `performEdit(0, -6 dB)`, `endEdit(0)` on the component
 //! handler), the second asks the frame to resize the view to 320x240.
 
@@ -384,7 +385,11 @@ impl GainView {
 
 impl IPlugViewTrait for GainView {
 	unsafe fn isPlatformTypeSupported(&self, r#type: FIDString) -> tresult {
-		let wanted = unsafe { std::ffi::CStr::from_ptr(kPlatformTypeX11EmbedWindowID) };
+		#[cfg(windows)]
+		let platform = kPlatformTypeHWND;
+		#[cfg(not(windows))]
+		let platform = kPlatformTypeX11EmbedWindowID;
+		let wanted = unsafe { std::ffi::CStr::from_ptr(platform) };
 		if !r#type.is_null() && unsafe { std::ffi::CStr::from_ptr(r#type) } == wanted {
 			kResultTrue
 		} else {

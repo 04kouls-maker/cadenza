@@ -24,5 +24,9 @@ rtrb.workspace = true
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 x11rb.workspace = true
 
+# Plugin editor windows (Win32) and the message loop of the plugin main thread.
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

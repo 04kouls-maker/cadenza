@@ -11,6 +11,10 @@
 //! file descriptors plugins registered, until the next plugin timer is due
 //! (at most [`CALLBACK_POLL`]), then serves `request_callback`, timers, fd
 //! events, window events and GUI requests (see [`crate::editor`]).
+//!
+//! On Windows the thread runs a Win32 message loop instead (`win32.rs`):
+//! editor windows are its child windows, and jobs and services are driven by
+//! messages so they keep running inside nested (modal) loops.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -22,7 +26,10 @@ use crate::clap::ClapState;
 use crate::error::PluginError;
 use crate::vst3::Vst3State;
 
-/// The instance whose editor an X11 window holds.
+#[cfg(windows)]
+mod win32;
+
+/// The instance whose editor one of our windows holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Owner {
 	Clap(u64),
@@ -32,31 +39,32 @@ pub(crate) enum Owner {
 /// Windowing state of the main thread.
 #[derive(Default)]
 pub(crate) struct GuiState {
-	#[cfg(all(unix, not(target_os = "macos")))]
-	display: Option<std::rc::Rc<crate::editor::x11::Display>>,
+	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	display: Option<std::rc::Rc<crate::editor::platform::Display>>,
 	/// Our top-level editor windows.
-	pub windows: HashMap<u32, Owner>,
+	pub windows: HashMap<crate::editor::WindowId, Owner>,
 }
 
 impl GuiState {
-	/// The X server connection, opened on first use.
-	#[cfg(all(unix, not(target_os = "macos")))]
-	pub fn display(&mut self) -> Result<std::rc::Rc<crate::editor::x11::Display>, String> {
+	/// The window layer (the X server connection, or the window class on
+	/// Windows), opened on first use.
+	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	pub fn display(&mut self) -> Result<std::rc::Rc<crate::editor::platform::Display>, String> {
 		if let Some(d) = &self.display {
 			return Ok(d.clone());
 		}
-		let d = std::rc::Rc::new(crate::editor::x11::Display::connect()?);
+		let d = std::rc::Rc::new(crate::editor::platform::Display::connect()?);
 		self.display = Some(d.clone());
 		Ok(d)
 	}
 
-	#[cfg(all(unix, not(target_os = "macos")))]
-	pub fn connected(&self) -> Option<std::rc::Rc<crate::editor::x11::Display>> {
+	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+	pub fn connected(&self) -> Option<std::rc::Rc<crate::editor::platform::Display>> {
 		self.display.clone()
 	}
 
 	/// Drops a broken connection (the next editor reconnects).
-	#[cfg(all(unix, not(target_os = "macos")))]
+	#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 	pub fn forget_display(&mut self) {
 		self.display = None;
 	}
@@ -79,6 +87,8 @@ struct MainThread {
 	jobs: Sender<Job>,
 	#[cfg(unix)]
 	wake: std::os::fd::OwnedFd,
+	#[cfg(windows)]
+	wake: win32::Waker,
 }
 
 impl MainThread {
@@ -91,6 +101,8 @@ impl MainThread {
 			// a full pipe (EAGAIN) already guarantees a wake-up.
 			unsafe { libc::write(self.wake.as_raw_fd(), (&raw const byte).cast(), 1) };
 		}
+		#[cfg(windows)]
+		self.wake.wake();
 	}
 }
 
@@ -110,7 +122,21 @@ fn main_thread() -> &'static MainThread {
 				wake: write,
 			}
 		}
-		#[cfg(not(unix))]
+		#[cfg(windows)]
+		{
+			let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+			std::thread::Builder::new()
+				.name("cadenza-plugin-main".into())
+				.spawn(move || win32::run(rx, ready_tx))
+				.expect("spawn plugin main thread");
+			MainThread {
+				jobs: tx,
+				wake: ready_rx
+					.recv()
+					.expect("the plugin main thread starts its message loop"),
+			}
+		}
+		#[cfg(not(any(unix, windows)))]
 		{
 			std::thread::Builder::new()
 				.name("cadenza-plugin-main".into())
@@ -217,7 +243,7 @@ fn run(rx: Receiver<Job>, wake: std::os::fd::OwnedFd) {
 	}
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn run(rx: Receiver<Job>) {
 	let mut state = MainState::default();
 	loop {

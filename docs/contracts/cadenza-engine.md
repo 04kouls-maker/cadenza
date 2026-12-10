@@ -101,6 +101,21 @@ gesture, window placed at pointer minus press offset with `ConfigureWindow`;
 unavailable); a position the user drags to is remembered per plugin id for the process's
 life and reused next time that plugin opens. Resizes both ways, close button (ours or the
 window manager's) = close (reported `Closed`).
+Windows (`editor::win32`, `main_thread::win32`; `editor::platform` aliases the window layer of
+the OS, both expose the same `Display`): the plugin main thread runs a Win32 message loop
+(`OleInitialize`d). Jobs (`WM_APP` wake-up) and the periodic service round (15 ms `WM_TIMER`)
+run from the window procedure of a hidden message-only window, so they are still served inside
+nested modal loops (the user dragging an editor window, a plugin's menu or dialog), and are
+skipped while a job or service is already running further up the stack (never re-entering a
+plugin). Each editor is a child of our own unowned top-level window with the system caption
+(no title strip: `TITLE_STRIP_HEIGHT` 0, client area = the plugin's size in physical pixels;
+resizable = sizing border, no maximize box): CLAP api `win32` (`set_scale` before `get_size`),
+VST3 `kPlatformTypeHWND` (`IPlugViewContentScaleSupport` before `getSize`); the scale is the
+target monitor's dpi / 96 and is sent again when the window changes monitor (`WM_DPICHANGED`,
+then the window follows the plugin's new size). The window procedure only queues
+`WindowEvent`s for the next service round. New windows center on the work area of the monitor
+under the pointer; the position a user drags to is remembered per plugin id as on X11. No
+sandbox on Windows, so editors (like the plugins) live in the host process.
 `PluginEditor` handle (from `instantiate_with_editor`, `ClapProcessor/Vst3Processor/
 SandboxedProcessor::editor()`, `Graph::plugin_editor`): `open(title)/close/is_open/poll()
 -> Vec<EditorEvent { GestureBegin, Value{param, plain}, GestureEnd, StateChanged, Closed }>/
@@ -115,7 +130,8 @@ skipped), handled by the child without the processor lock; the child queues even
 Vec<EditorUpdate>/capture_editor_states(project, devices)/take_editor_states()`; `load` carries
 dirty live states over to the new instances and re-opens open editors; `set_live_param` skips
 echoing a value the editor just reported. Display tests: `cargo test -p cadenza-plugin-host
---release --test editor_display -- --ignored --test-threads 1` (scripted plugins + Surge XT/LSP).
+--release --test editor_display -- --ignored --test-threads 1` (scripted plugins + Surge XT/LSP);
+on Windows `--test editor_windows` runs by default (scripted plugins in real windows).
 Sample zones: `compile` converts `Device.zones` (or any `uses_samples` device) to DSP zones whose
 audio is decoded + resampled to the engine rate through `AudioCache::global()` and shared as
 `Arc` (`samples::CachedSample`, no copy, nothing on the audio thread); a missing/unreadable

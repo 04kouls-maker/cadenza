@@ -1,22 +1,25 @@
 //! Plugin editors without a display: the scripted test plugin
-//! (`dev.cadenza.test.gui`) opens a "floating" X11 editor that needs no X
-//! server, then reports a GUI edit through the CLAP timer, flush and output
-//! event paths. Covered in-process and sandboxed, while processing and while
-//! idle (transport stopped). Display-dependent tests live in
-//! `editor_display.rs`.
+//! (`dev.cadenza.test.gui`) opens a "floating" editor (X11, or Win32 on
+//! Windows) that needs no window at all, then reports a GUI edit through the
+//! CLAP timer, flush and output event paths. Covered in-process and (where
+//! there is a sandbox) sandboxed, while processing and while idle (transport
+//! stopped). Tests with real windows live in `editor_display.rs` (X11) and
+//! `editor_windows.rs` (Windows).
 
-// Plugin editors are X11-only for now (`EDITORS_SUPPORTED`).
-#![cfg(all(unix, not(target_os = "macos")))]
+// Where plugin editors exist (`EDITORS_SUPPORTED`).
+#![cfg(any(windows, all(unix, not(target_os = "macos"))))]
 
 mod common;
 
 use std::time::{Duration, Instant};
 
 use cadenza_dsp::{Processor, Transport};
-use cadenza_plugin_host::{
-	EditorEvent, PluginEditor, ProcessMode, instantiate_sandboxed, instantiate_with_editor,
-};
-use common::{gui_descriptor, sandbox_options};
+#[cfg(unix)]
+use cadenza_plugin_host::instantiate_sandboxed;
+use cadenza_plugin_host::{EditorEvent, PluginEditor, ProcessMode, instantiate_with_editor};
+use common::gui_descriptor;
+#[cfg(unix)]
+use common::sandbox_options;
 
 const SR: f32 = 48_000.0;
 const BLOCK: usize = 64;
@@ -132,6 +135,7 @@ fn in_process_editor_reports_gui_edits_while_idle() {
 	editor_round(p.as_mut(), &editor, true);
 }
 
+#[cfg(unix)]
 #[test]
 fn sandboxed_editor_reports_gui_edits_while_processing() {
 	let mut p = instantiate_sandboxed(
@@ -147,6 +151,7 @@ fn sandboxed_editor_reports_gui_edits_while_processing() {
 	editor_round(&mut p, &editor, false);
 }
 
+#[cfg(unix)]
 #[test]
 fn sandboxed_editor_reports_gui_edits_while_idle() {
 	let mut p = instantiate_sandboxed(
@@ -162,8 +167,9 @@ fn sandboxed_editor_reports_gui_edits_while_idle() {
 	editor_round(&mut p, &editor, true);
 }
 
+#[cfg(unix)]
 #[test]
-fn editor_handles_outlive_their_instance_and_crashes_close_the_editor() {
+fn sandbox_crashes_close_the_editor() {
 	let mut p = instantiate_sandboxed(
 		gui_descriptor(),
 		SR,
@@ -176,10 +182,7 @@ fn editor_handles_outlive_their_instance_and_crashes_close_the_editor() {
 	let editor = p.editor();
 	editor.open("Crash — Track").unwrap();
 	// The sandbox process dies: the editor is reported closed, once.
-	#[cfg(unix)]
-	unsafe {
-		libc::kill(p.pid().unwrap() as i32, libc::SIGKILL)
-	};
+	unsafe { libc::kill(p.pid().unwrap() as i32, libc::SIGKILL) };
 	let started = Instant::now();
 	let mut events = Vec::new();
 	while !events.contains(&EditorEvent::Closed) {
@@ -193,9 +196,12 @@ fn editor_handles_outlive_their_instance_and_crashes_close_the_editor() {
 	assert!(editor.poll().is_empty());
 	assert!(editor.open("again").is_err());
 	assert!(editor.save_state().is_err());
+}
 
-	// In-process: dropping the processor tears the editor down with it; the
-	// handle then fails cleanly.
+/// In-process: dropping the processor tears the editor down with it; the
+/// handle then fails cleanly.
+#[test]
+fn editor_handles_outlive_their_instance() {
 	let (p, editor) =
 		instantiate_with_editor(gui_descriptor(), SR, BLOCK, None, ProcessMode::Realtime).unwrap();
 	editor.open("Dropped — Track").unwrap();

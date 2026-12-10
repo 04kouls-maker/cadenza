@@ -975,6 +975,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "vst3",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -985,6 +986,7 @@ dependencies = [
  "clack-extensions",
  "clack-plugin",
  "vst3",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 

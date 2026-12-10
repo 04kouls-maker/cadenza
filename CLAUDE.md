@@ -24,14 +24,14 @@ text documents). We take ideas, never code or assets (clean-room).
 | `cadenza-midi-io` | SMF import (-> undoable `Batch`; MPE files: per-note bends, `mpe_import`) / export (+ MPE: `export_mpe`), hardware MIDI input (midir -> rtrb), recorder | core, model, theory, dsp |
 | `cadenza-engine` | compiles a `Project` into a render graph; offline render/export (mixdown + stems jobs with progress/cancel), mix analysis (`analyze_mix`, `analyze_mix_detailed`), realtime playback (cpal) + live MIDI monitoring, audio input + input monitoring, recording (WAV takes, MIDI), metronome + count-in, rendered copies of audio clips with note edits (`note_render`) | core, model, dsp, audio-io, midi-io, analysis, notes |
 | `cadenza-mcp` | MCP server (rmcp, stdio) exposing the command API as AI tools | model, theory, engine, dsp, audio-io, midi-io |
-| `cadenza-plugin-host` | CLAP (clack) + VST3 hosting, out-of-process scanner, catalog, per-plugin sandbox process (Unix: shm + futex / macOS `os_sync`), plugin editor windows (X11) | dsp |
+| `cadenza-plugin-host` | CLAP (clack) + VST3 hosting, out-of-process scanner, catalog, per-plugin sandbox process (Unix: shm + futex / macOS `os_sync`), plugin editor windows (X11, Win32) | dsp |
 | `cadenza-agent` | embedded AI producer: provider-agnostic `LlmProvider` tool loop (OpenRouter + generic OpenAI-compatible), budget cap, JSONL transcript; `Agent` (compose from a brief) and `SessionAgent` (in-app chat on a shared session) | model, mcp |
 | `cadenza-update` | update check + self-update from GitHub releases: `check` (`releases/latest`, semver, no prereleases), `detect` -> `InstallKind` (AppImage, install.sh folder, Windows installer, macOS app/dmg, `Manual` for package-manager/dev/read-only), `install` (asset download behind `Fetcher`, `SHA256SUMS` verify; AppImage replaced, folder/bundle staged), `finish` (staged swap with rollback, only after the app quit), `launch` | core |
 | `cadenza-cli` | `cadenza` binary: `update [--check]`, `render`, `export` (mixdown/stems), `collect`, `relink`, `pack`, `unpack`, `analyze`, `play` (`--midi-in --monitor`), `monitor`, `midi-ports`, `import-midi`, `export-midi`, `mcp`, `scan-plugins`, `list-plugins`, `compose`, `chat` (one AI request on a project), `mix` (AI sound-engineer pass: `--target-lufs`, `--reference`, `--notes`, `--dry-run`, `-o`; analysis before/after + changed numbers), `library list|validate|import` (style library packs; MIDI -> pattern), `notes analyze|segment|to-midi|tune|eval|eval-pitch|corpus` (pitch/feature analysis of a file, cached; notes of a file with forced splits; a recording to a .mid (`--hum`, `--bends`, `--key`, `--quantize`, `--algorithm auto|mono|poly|percussive|pitched`, `--mpe`, `--drum-note`); pitch correction rendered to a WAV with before -> after cents per note (`--key` (or `auto`: fitted scale + offset, reason per note), `--center`, `--vibrato`, `--transpose`, `--formant`, `--sibilants`); score a note detector or a pitch tracker; write the synthetic corpus), `tune` (AI tuning engineer on an audio clip: `--clip|--track`, `--key`, `--reference` MIDI clip, `--notes`, `--dry-run`, `-o`), `gui` (starts `cadenza-app`) | all |
 | `cadenza-app` | `cadenza-app` desktop GUI (egui/eframe, wgpu): transport, arrange, piano roll, mixer with live meters, browser (devices/presets/files), inspector, AI producer chat; `AppState` over the shared MCP `Session` | core, model, theory, dsp, engine, mcp, agent, plugin-host, audio-io, midi-io, update |
 | `cadenza-test-plugins` | tiny CLAP/VST3 plugins for tests (gain, sine, crash; routing: sidechain ducker with presets, multi-output; `clap_gui` scripted editor; VST3 gain with a scripted `IPlugView` and an `IUnitInfo` program list) | — |
 
-Future: sandbox on Windows, plugin editors on Windows/macOS (HWND/NSView), native Wayland plugin GUIs.
+Future: sandbox on Windows, plugin editors on macOS (NSView), native Wayland plugin GUIs.
 
 ## Platforms, CI and releases
 
@@ -39,7 +39,7 @@ Future: sandbox on Windows, plugin editors on Windows/macOS (HWND/NSView), nativ
 |---|---|---|---|
 | build, tests | yes | yes | yes |
 | plugin sandbox | futex | `os_sync_wait_on_address` (14.4+, `dlsym`), else polling | no (`SANDBOX_SUPPORTED` false): `PluginHosting::from_env` = in-process, logged once |
-| plugin editors | X11/XWayland | no | no (`EDITORS_SUPPORTED` false: inspector "Edit" disabled with a hint, generic controls) |
+| plugin editors | X11/XWayland | no (`EDITORS_SUPPORTED` false: inspector "Edit" disabled with a hint, generic controls) | Win32 (`HWND`), in the app's process like the plugins |
 | realtime promotion | `SCHED_FIFO`/RealtimeKit | Mach time-constraint policy | `THREAD_PRIORITY_TIME_CRITICAL` |
 | per-user folders | XDG | `~/Library/{Application Support,Caches}` | `%APPDATA%` / `%LOCALAPPDATA%` |
 
