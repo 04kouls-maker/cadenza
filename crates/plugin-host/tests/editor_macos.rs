@@ -427,9 +427,21 @@ fn nested(title: &str) -> (SandboxedProcessor, PluginEditor, u32, Vec<EditorEven
 	(p, editor, pid, events)
 }
 
-/// The nested loop ran its full time (run result 3: timed out, not stopped by
-/// the host) and found its view where it was.
-const NESTED_END: &str = "nested=end result=3 in_window=true";
+/// The nested loop ran its full time and found its view where it was.
+const NESTED_END: &str = "nested=end in_window=true";
+
+/// The host only ever stops the main run loop to hand it over to an
+/// application that is not running yet: never under a plugin's modal loop.
+fn check_nest_stops(pid: u32) {
+	let report = report(pid);
+	let stops: Vec<_> = report
+		.iter()
+		.filter(|l| l.starts_with("nest_stops="))
+		.collect();
+	println!("{stops:?}");
+	assert_eq!(stops.len(), 1, "{report:#?}");
+	assert!(stops[0].ends_with("app_running=true"), "{report:#?}");
+}
 
 /// A host close that arrives while a plugin runs a modal loop from inside
 /// its editor answers at once, but the editor is only torn down when that
@@ -455,6 +467,7 @@ fn closing_waits_for_a_plugin_modal_loop() {
 	assert!(!seen.iter().any(|l| l == "removed=true"), "{seen:#?}");
 	assert_eq!(windows.len(), 1, "{windows:?}");
 	wait_report(&mut p, &editor, &mut events, pid, NESTED_END, 1);
+	check_nest_stops(pid);
 	wait_report(&mut p, &editor, &mut events, pid, "removed=true", 1);
 	wait_windows(
 		&mut p,
@@ -492,6 +505,7 @@ fn reopening_during_a_modal_loop_keeps_the_editor() {
 		"the reopen did not arrive during the modal loop, so this run proves nothing: {seen:#?}"
 	);
 	wait_report(&mut p, &editor, &mut events, pid, NESTED_END, 1);
+	check_nest_stops(pid);
 	// Well past the service rounds that would have run the close.
 	run(
 		&mut p,

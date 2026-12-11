@@ -17,9 +17,10 @@
 //!   dispatches events to the window and its views;
 //! - then it resizes the window as a user would (360x280) and reports
 //!   `host_resize=360x280` when the host passes that size on to the plugin;
-//! - `nested=begin` / `nested=end ...` around a run of the main run loop in
+//! - `nested=begin` / `nested=end ...` around a loop on the main run loop in
 //!   the modal-panel mode, started from the event handler when the plugin's
 //!   `nest` control is on (what a plugin's modal dialog does to its host);
+//!   `nest_stops=<n> ...` before the end: how often a run of it was stopped;
 //! - `removed=true` when the view is destroyed, preceded by
 //!   `destroyed_while_nested=true` if that happens inside the nested loop.
 //!
@@ -30,6 +31,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::io::Write;
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -40,7 +42,7 @@ use objc2_app_kit::{
 	NSEventType, NSModalPanelRunLoopMode, NSResponder, NSRunningApplication, NSView,
 	NSWindowButton,
 };
-use objc2_core_foundation::{CFRunLoop, CFString};
+use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, CFString};
 use objc2_foundation::{NSBundle, NSObject, NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
 
 /// Subtypes of the application-defined events the view posts to itself.
@@ -107,16 +109,33 @@ fn nest(view: &TestView) {
 	// bridged to `CFString`.
 	let mode: &CFString =
 		unsafe { &*(NSModalPanelRunLoopMode as *const NSString).cast::<CFString>() };
-	let result = CFRunLoop::run_in_mode(Some(mode), NEST_SECONDS, false);
+	// Like a modal session, the loop goes on when a run of it is stopped (on
+	// macOS 15 one is, when the host raises the window during it).
+	let started = Instant::now();
+	let (mut stops, mut app_ran) = (0, true);
+	loop {
+		let left = NEST_SECONDS - started.elapsed().as_secs_f64();
+		if left <= 0.0 {
+			break;
+		}
+		let result = CFRunLoop::run_in_mode(Some(mode), left, false);
+		if result == CFRunLoopRunResult::Finished {
+			// Nothing to wait on in this mode: do not spin.
+			std::thread::sleep(Duration::from_millis(1));
+		} else if result == CFRunLoopRunResult::Stopped {
+			stops += 1;
+			// A host only has a reason to stop the loop while its
+			// application is not running.
+			app_ran &= MainThreadMarker::new()
+				.is_some_and(|mtm| NSApplication::sharedApplication(mtm).isRunning());
+		}
+	}
 	NESTED.set(false);
 	view.setNeedsDisplay(true);
+	report("nest_stops", format!("{stops} app_running={app_ran}"));
 	report(
 		"nested",
-		format!(
-			"end result={} in_window={}",
-			result.0,
-			view.window().is_some()
-		),
+		format!("end in_window={}", view.window().is_some()),
 	);
 }
 
